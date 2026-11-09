@@ -722,7 +722,7 @@ def create_skill_agent_tool(
         ] = None,
         model: Annotated[
             str | None,
-            "Optional model override (e.g. 'xai/grok-4.7', 'groq/llama-3.3-70b-versatile', 'anthropic/claude-sonnet-4-6', 'openai/gpt-5.4', 'google/gemini-4-argon', 'mistral/mistral-large-latest'). If omitted, automatically resolves from configured API keys.",
+            "Optional model override (e.g. 'google/gemini-4-argon', 'openai/gpt-6.1-sol', 'anthropic/claude-sonnet-5-5', 'xai/grok-4.7', 'groq/qwen/qwen3.8-27b', 'mistral/zai-glm-5-3-flash', 'bedrock/global.anthropic.claude-sonnet-5-3', 'bedrock-mantle/openai.gpt-6.1-sol', 'ollama/kimi-k3', 'litellm/claude-sonnet-5-5', 'writer/palmyra-x6'). If omitted, automatically resolves from configured API keys.",
         ] = None,
     ) -> AsyncIterator[Any]:
         """Execute a specialized skill in an isolated sub-agent with real-time streaming (Pattern #3).
@@ -737,8 +737,8 @@ def create_skill_agent_tool(
             request: Specific request or task for the skill sub-agent to accomplish
             assigned_tools: Optional list of additional tool names from the Strands tool registry
                 to assign to this skill sub-agent for this execution.
-            model: Optional model override string (e.g. 'xai/grok-4.7', 'groq/llama-3.3-70b-versatile',
-                'anthropic/claude-sonnet-4-6', 'openai/gpt-5.4', 'google/gemini-4-argon').
+            model: Optional model override string (e.g. 'google/gemini-4-argon', 'openai/gpt-6.1-sol',
+                'anthropic/claude-sonnet-5-5', 'xai/grok-4.7', 'groq/qwen/qwen3.8-27b').
 
         Yields:
             dict: Intermediate events with keys: skill_name, agent, event, assigned_tools

@@ -15,7 +15,7 @@ from strands_server.apps.recipes import (
 )
 
 GENERATED_TOOLS = frozenset(
-    {"youtube", "youtube_read", "youtube_write", "youtube_analytics", "youtube_transcript"}
+    {"youtube_transcript", "use_google"}
 )
 
 
@@ -65,7 +65,7 @@ def workspace() -> PrefabApp:
         detail_fields=(("text", "Details"),),
         create_form=(YouTubeTranscriptForm, youtube_transcript_run),
         notes=(
-            "Includes youtube, youtube_read, youtube_write, youtube_analytics, and youtube_transcript from strands-pack.",
+            "Includes youtube_transcript and direct YouTube Data v3 / Analytics v2 access via use_google.",
         ),
     )
 

@@ -407,6 +407,10 @@ def create_harness(
     caching_on = bool(defaults.DEFAULT_CACHING) if not caching_explicit else bool(caching)
     gemini_tools = agent_kwargs.pop("gemini_tools", None)
     xai_tools = agent_kwargs.pop("xai_tools", None)
+    api_key_id = agent_kwargs.pop("api_key_id", None)
+    project = agent_kwargs.pop("project", None)
+    namespace = str(agent_kwargs.pop("namespace", "default") or "default")
+    agent_name = agent_kwargs.get("name") if isinstance(agent_kwargs.get("name"), str) else None
     resolved_model = resolve_model(
         model,
         defaults.DEFAULT_MODEL,
@@ -417,6 +421,10 @@ def create_harness(
         gemini_tools=gemini_tools,
         xai_tools=xai_tools,
         xai_native_tools=(web_search == "native" or xai_tools is not None),
+        api_key_id=api_key_id if isinstance(api_key_id, str) else None,
+        project=project if isinstance(project, str) else None,
+        agent_name=agent_name,
+        namespace=namespace,
     )
     if isinstance(resolved_model, ModelRouter) and "retry_strategy" not in agent_kwargs:
         agent_kwargs["retry_strategy"] = None

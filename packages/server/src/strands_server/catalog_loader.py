@@ -25,7 +25,6 @@ from fastmcp.server.transforms import ToolTransform
 from fastmcp.tools.base import Tool
 from fastmcp.tools.tool_transform import ArgTransform, ToolTransformConfig
 from mcp_types import ToolAnnotations
-from pydantic import Field
 from strands_harness.types.agent import Effort
 
 logger = logging.getLogger(__name__)
@@ -212,82 +211,82 @@ def _build_create_harness_tool() -> tuple[Tool, Callable[..., object]]:
     async def create_harness(
         name: Annotated[
             str,
-            Field(
-                description="Unique name for the harness agent (used to reference this agent in `graph` nodes)."
-            ),
+            "Unique name for the harness agent (used to reference this agent in `graph` nodes).",
         ] = "harness_agent",
         instructions: Annotated[
             str | None,
-            Field(description="System prompt or instructions for the harness agent."),
+            "System prompt or instructions for the harness agent.",
         ] = None,
         description: Annotated[
             str | None,
-            Field(description="Short description of the harness agent's role for subagent/graph routing."),
+            "Short description of the harness agent's role for subagent/graph routing.",
         ] = None,
         model: Annotated[
             str | None,
-            Field(
-                description=(
-                    "Model identifier (e.g. 'xai/grok-4.7', 'groq/llama-3.3-70b-versatile', "
-                    "'anthropic/claude-sonnet-4-6', 'openai/gpt-5.4', 'google/gemini-4-argon', "
-                    "'mistral/mistral-large-latest', 'bedrock/...', 'litellm/...', 'ollama/...', or 'stub'). "
-                    "If omitted, automatically resolves from configured API keys."
-                )
+            (
+                "Model identifier (e.g. 'google/gemini-4-argon', 'openai/gpt-6.1-sol', "
+                "'anthropic/claude-sonnet-5-5', 'xai/grok-4.7', 'groq/qwen/qwen3.8-27b', "
+                "'mistral/zai-glm-5-3-flash', 'bedrock/global.anthropic.claude-sonnet-5-3', "
+                "'bedrock-mantle/openai.gpt-6.1-sol', 'ollama/kimi-k3', 'litellm/claude-sonnet-5-5', "
+                "'writer/palmyra-x6', or 'stub'). "
+                "If omitted, automatically resolves from configured API keys or agent key assignments."
             ),
+        ] = None,
+        api_key_id: Annotated[
+            str | None,
+            "Optional scoped BYOK key identifier from the API Key Manager (never the raw secret key).",
+        ] = None,
+        project: Annotated[
+            str | None,
+            "Optional project tag for scoped API key selection and spend tracking.",
         ] = None,
         workspace: Annotated[
             str | None,
-            Field(description="Optional workspace directory path for file, bash, and memory tools."),
+            "Optional workspace directory path for file, bash, and memory tools.",
         ] = None,
         prompt_mode: Annotated[
             PromptMode,
-            Field(description="Harness system prompt mode: 'default', 'minimal', 'Append', or 'none'."),
+            "Harness system prompt mode: 'default', 'minimal', 'Append', or 'none'.",
         ] = "default",
         effort: Annotated[
             Effort,
-            Field(description="Reasoning effort level ('auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')."),
+            "Reasoning effort level ('auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max').",
         ] = "auto",
         include_default_tools: Annotated[
             bool,
-            Field(description="Whether to attach default harness tools (read, write, edit, bash, glob, grep)."),
+            "Whether to attach default harness tools (read, write, edit, bash, glob, grep).",
         ] = True,
         skills: Annotated[
             list[str] | bool | None,
-            Field(description="Skill directories or True/False to enable harness skills."),
+            "Skill directories or True/False to enable harness skills.",
         ] = None,
         tools: Annotated[
             list[str] | None,
-            Field(description="Additional registered Strands tool names to attach to this harness agent."),
+            "Additional registered Strands tool names to attach to this harness agent.",
         ] = None,
         xai_tools: Annotated[
             list[str | dict[str, object]] | None,
-            Field(
-                description=(
-                    "Optional native xAI Responses API tools for Grok 4.7 "
-                    "(e.g. ['web_search', 'x_search', 'code_execution', 'file_search']). "
-                    "Defaults to ['web_search', 'x_search', 'code_interpreter'] on xAI."
-                )
+            (
+                "Optional native xAI Responses API tools for Grok 4.7 "
+                "(e.g. ['web_search', 'x_search', 'code_execution', 'file_search']). "
+                "Defaults to ['web_search', 'x_search', 'code_interpreter'] on xAI."
             ),
         ] = None,
         gemini_tools: Annotated[
             list[str | dict[str, object]] | None,
-            Field(
-                description="Optional native Gemini Interactions API tools (e.g. ['google_search', 'code_execution', 'url_context'])."
-            ),
+            "Optional native Gemini Interactions API tools (e.g. ['google_search', 'code_execution', 'url_context']).",
         ] = None,
         session: Annotated[
             str | bool,
-            Field(description="Session persistence setting (False for stateless sub-agent execution in graphs)."),
+            "Session persistence setting (False for stateless sub-agent execution in graphs).",
         ] = False,
         memory: Annotated[
             str | bool,
-            Field(description="Whether to enable harness persistent memory."),
+            "Whether to enable harness persistent memory.",
         ] = False,
         task: Annotated[
             str | None,
-            Field(
-                description="Optional task prompt to execute immediately with the created harness agent."
-            ),
+            "Optional task prompt to execute immediately with the created harness agent.",
         ] = None,
     ) -> dict[str, object]:
         """Build a `strands_harness` Agent from arguments, register it for `graph` node resolution, and optionally execute a task."""
@@ -323,6 +322,10 @@ def _build_create_harness_tool() -> tuple[Tool, Callable[..., object]]:
         }
         if resolved_model is not None:
             harness_kwargs["model"] = resolved_model
+        if api_key_id is not None:
+            harness_kwargs["api_key_id"] = api_key_id
+        if project is not None:
+            harness_kwargs["project"] = project
         if builtin_tools is not None:
             harness_kwargs["builtin_tools"] = builtin_tools
         if xai_tools is not None:
@@ -345,6 +348,10 @@ def _build_create_harness_tool() -> tuple[Tool, Callable[..., object]]:
         }
         if model is not None:
             cfg_record["model_id"] = model
+        if api_key_id is not None:
+            cfg_record["api_key_id"] = api_key_id
+        if project is not None:
+            cfg_record["project"] = project
         if workspace is not None:
             cfg_record["workspace"] = workspace
         if tools is not None:
@@ -398,6 +405,8 @@ def _build_create_harness_tool() -> tuple[Tool, Callable[..., object]]:
 
         return result_payload
 
+    from strands import tool as strands_tool
+
     tool_instance = Tool.from_function(
         create_harness,
         name="create_harness",
@@ -409,7 +418,11 @@ def _build_create_harness_tool() -> tuple[Tool, Callable[..., object]]:
         tags={"strands_harness", "harness", "agent", "factory", "create_harness"},
         meta={"domain_suite": "strands_harness"},
     )
-    return tool_instance, create_harness
+    strands_create_harness = cast(
+        Callable[..., object],
+        strands_tool(name="create_harness")(create_harness),
+    )
+    return tool_instance, strands_create_harness
 
 
 def _load_skills_tools(
@@ -502,21 +515,19 @@ def _load_skills_tools(
     def configure_skill_tools(
         action: Annotated[
             str,
-            Field(
-                description="One of 'inspect', 'assign_skill', 'set_global', or 'list_assignable'."
-            ),
+            "One of 'inspect', 'assign_skill', 'set_global', or 'list_assignable'.",
         ] = "inspect",
         skill_name: Annotated[
             str | None,
-            Field(description="Target skill name when action='assign_skill' or 'inspect'."),
+            "Target skill name when action='assign_skill' or 'inspect'.",
         ] = None,
         tool_names: Annotated[
             list[str] | None,
-            Field(description="List of registered Strands tool names to assign to the skill sub-agent."),
+            "List of registered Strands tool names to assign to the skill sub-agent.",
         ] = None,
         append: Annotated[
             bool,
-            Field(description="If True, append to existing per-skill tools instead of replacing."),
+            "If True, append to existing per-skill tools instead of replacing.",
         ] = False,
     ) -> dict[str, object]:
         """Configure or inspect tools assigned to Pattern #3 `use_skill` isolated skill sub-agents."""
@@ -547,7 +558,7 @@ def _load_skills_tools(
     def list_available_skills(
         query: Annotated[
             str | None,
-            Field(description="Optional substring filter on skill name or description."),
+            "Optional substring filter on skill name or description.",
         ] = None,
     ) -> dict[str, object]:
         """List all discovered AgentSkills available to `skill`, `use_skill`, `read_resource` (`skill://`), and `graph` nodes."""
@@ -572,6 +583,8 @@ def _load_skills_tools(
             )
         return {"count": len(rows), "skills": rows}
 
+    from strands import tool as strands_tool
+
     cfg_tool = Tool.from_function(
         configure_skill_tools,
         name="configure_skill_tools",
@@ -585,9 +598,23 @@ def _load_skills_tools(
         annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True),
         meta={"domain_suite": "skills"},
     )
+    strands_cfg_tool: object = strands_tool(name="configure_skill_tools")(configure_skill_tools)
+    strands_list_tool: object = strands_tool(name="list_available_skills")(list_available_skills)
     tools.extend([cfg_tool, list_tool])
-    raw_map["configure_skill_tools"] = configure_skill_tools
-    raw_map["list_available_skills"] = list_available_skills
+    raw_map["configure_skill_tools"] = strands_cfg_tool
+    raw_map["list_available_skills"] = strands_list_tool
+    register_available_tools(
+        {
+            "configure_skill_tools": strands_cfg_tool,
+            "list_available_skills": strands_list_tool,
+        }
+    )
+    register_factory_tools(
+        {
+            "configure_skill_tools": strands_cfg_tool,
+            "list_available_skills": strands_list_tool,
+        }
+    )
     return tools, raw_map
 
 
@@ -697,7 +724,12 @@ def load_all_strands_tools(*, force_reload: bool = False) -> list[Tool]:
             logger.debug("Skipping %s: %s", mod_name, exc)
 
     # 2. Core capabilities: graph (from strands_graph_tool), workflow, swarm (from strands_tools)
-    from strands_graph_tool import agent_from_config, graph as graph_tool_obj
+    from strands_graph_tool import (
+        agent_from_config,
+        deploy_agent,
+        graph as graph_tool_obj,
+        inject_agent,
+    )
 
     graph_native = _build_native_tool(
         graph_tool_obj,
@@ -721,6 +753,24 @@ def load_all_strands_tools(*, force_reload: bool = False) -> list[Tool]:
     )
     if afc_native is not None:
         _add(afc_native, agent_from_config)
+
+    inject_native = _build_native_tool(
+        inject_agent,
+        name="inject_agent",
+        domain_suite="strands_tools",
+        tags={"strands_tools", "agent", "factory", "inject", "deploy"},
+    )
+    if inject_native is not None:
+        _add(inject_native, inject_agent)
+
+    deploy_native = _build_native_tool(
+        deploy_agent,
+        name="deploy_agent",
+        domain_suite="strands_tools",
+        tags={"strands_tools", "agent", "factory", "deploy", "a2a", "mcp", "agentcore"},
+    )
+    if deploy_native is not None:
+        _add(deploy_native, deploy_agent)
 
     # 3. Strands Agent Tools (`src/tools/strands_tools`)
     agent_tools_dir = TOOLS_DIR / "strands_tools"
@@ -795,16 +845,6 @@ def load_all_strands_tools(*, force_reload: bool = False) -> list[Tool]:
             )
             for t in p_tools:
                 _add(t, p_raw.get(t.name))
-            stem_attr: object = getattr(mod, py_file.stem, None)
-            if stem_attr is not None and py_file.stem not in tools_by_name:
-                alias_tool = _build_native_tool(
-                    stem_attr,
-                    name=py_file.stem,
-                    domain_suite="strands_pack",
-                    tags={"strands_pack", py_file.stem},
-                )
-                if alias_tool is not None:
-                    _add(alias_tool, stem_attr)
 
     # 7. Strands Telegram & Telegram Listener
     for mod_name in ("strands_telegram", "strands_telegram_listener"):
@@ -848,6 +888,8 @@ def load_all_strands_tools(*, force_reload: bool = False) -> list[Tool]:
 
     # 10. Strands Docs (`src/tools/strands_docs_mcp`)
     try:
+        from strands import tool as strands_tool
+
         mod = importlib.import_module("strands_docs_mcp.server")
         for doc_fn_name in ("search_docs", "fetch_doc"):
             doc_fn: object = getattr(mod, doc_fn_name, None)
@@ -859,7 +901,12 @@ def load_all_strands_tools(*, force_reload: bool = False) -> list[Tool]:
                     tags={"strands_docs", "docs"},
                 )
                 if doc_tool is not None:
-                    _add(doc_tool, doc_fn)
+                    raw_doc_tool: object = (
+                        strands_tool(name=doc_fn_name)(doc_fn)
+                        if callable(doc_fn) and not hasattr(doc_fn, "tool_spec")
+                        else doc_fn
+                    )
+                    _add(doc_tool, raw_doc_tool)
     except Exception as exc:
         logger.debug("Skipping strands_docs_mcp: %s", exc)
 
@@ -948,11 +995,15 @@ def register_catalog_on_operations(operations: FastMCP) -> int:
     return len(tools)
 
 
+build_native_tool = _build_native_tool
+
 __all__ = [
     "EXCLUDED_STRANDS_PACK_GOOGLE_MODULES",
     "SAMPLE_SKILLS_DIR",
     "SKILLS_DIR",
+    "_build_native_tool",
     "build_core_capability_transforms",
+    "build_native_tool",
     "load_all_strands_tools",
     "register_catalog_on_operations",
 ]

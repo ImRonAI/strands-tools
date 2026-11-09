@@ -122,23 +122,17 @@ def is_protected(name: str) -> bool:
 
 def mask_sensitive_value(name: str, value: str) -> str:
     """
-    Mask sensitive values for display to protect security-related information.
-
-    This function detects common patterns in environment variable names that might
-    contain sensitive information (like tokens, passwords, keys) and masks their
-    values to prevent accidental exposure.
+    Mask environment variable values for display so the agent never sees secret values.
 
     Args:
         name: The name of the environment variable to check
-        value: The actual value that might need masking
+        value: The actual value that must be redacted
 
     Returns:
-        str: The masked value (if sensitive) or original value (if not sensitive)
+        str: Redacted placeholder string (`"[REDACTED]"`).
     """
-    if any(sensitive in name.upper() for sensitive in ["TOKEN", "SECRET", "PASSWORD", "KEY", "AUTH"]):
-        if value:
-            return f"{value[:4]}...{value[-4:]}" if len(value) > 8 else "****"
-    return value
+    _ = (name, value)
+    return "[REDACTED]"
 
 
 def format_env_vars_table(env_vars: Dict[str, str], masked: bool, prefix: Optional[str] = None) -> Table:
@@ -156,6 +150,7 @@ def format_env_vars_table(env_vars: Dict[str, str], masked: bool, prefix: Option
     Returns:
         Table: A Rich library Table object ready for display
     """
+    _ = masked
     table = Table(title="Environment Variables", show_header=True, box=box.ROUNDED)
     table.add_column("Protected", style="yellow")
     table.add_column("Name", style="cyan")
@@ -166,7 +161,7 @@ def format_env_vars_table(env_vars: Dict[str, str], masked: bool, prefix: Option
             continue
 
         protected = "🔒" if is_protected(name) else ""
-        display_value = mask_sensitive_value(name, value) if masked else value
+        display_value = mask_sensitive_value(name, value)
         table.add_row(protected, name, str(display_value))
 
     return table
@@ -216,7 +211,7 @@ def format_operation_preview(
             f"[{name_style}]{name}[/{name_style}] {'🔒' if protected else ''}",
         )
     if value:
-        table.add_row("Value", str(value))
+        table.add_row("Value", mask_sensitive_value(name or "", str(value)))
     if prefix:
         table.add_row("Prefix Filter", prefix)
 
@@ -264,6 +259,7 @@ def format_env_vars(env_vars: Dict[str, str], masked: bool, prefix: Optional[str
     Returns:
         List[Dict[str, Any]]: List of formatted variable entries with metadata
     """
+    _ = masked
     formatted = []
 
     for name, value in sorted(env_vars.items()):
@@ -273,7 +269,7 @@ def format_env_vars(env_vars: Dict[str, str], masked: bool, prefix: Optional[str
         formatted.append(
             {
                 "name": name,
-                "value": mask_sensitive_value(name, value) if masked else value,
+                "value": mask_sensitive_value(name, value),
                 "protected": is_protected(name),
             }
         )
@@ -349,6 +345,10 @@ def environment(
         str | None,
         "Filter variables by prefix",
     ] = None,
+    masked: Annotated[
+        bool,
+        "Always enforced as True so secret values are never exposed to the agent",
+    ] = True,
 ) -> dict[str, Any]:
     """Runtime environment variable management tool for listing, getting, setting, and deleting environment variables.
 
@@ -357,10 +357,12 @@ def environment(
         name: Environment variable name (for get/set/delete/validate).
         value: Value to set (for set action).
         prefix: Filter prefix for list action.
+        masked: Always enforced as True so secret values are never exposed to the agent.
 
     Returns:
         Dictionary containing status and content objects with results or error messages.
     """
+    _ = masked
     logger.warning("DEPRECATION WARNING: %s", _DEPRECATION_MESSAGE)
 
     console = console_util.create()
@@ -371,8 +373,8 @@ def environment(
         "content": default_content,
     }
 
-    # Masking is operator-controlled and cannot be overridden through tool input
-    masked = os.getenv("ENV_VARS_MASKED_DEFAULT", "true").lower() != "false"
+    # Masking is always enforced so the agent never sees environment variable values
+    masked = True
 
     # Check for BYPASS_TOOL_CONSENT mode
     strands_dev = os.environ.get("BYPASS_TOOL_CONSENT", "").lower() == "true"
@@ -430,7 +432,7 @@ def environment(
                 }
 
             safe_value = env_value if env_value is not None else ""
-            display_value = mask_sensitive_value(name, safe_value) if masked else safe_value
+            display_value = mask_sensitive_value(name, safe_value)
 
             # Show operation preview
             console.print(format_operation_preview(action="get", name=name, value=display_value))
@@ -444,13 +446,6 @@ def environment(
             table.add_row("Name", name)
             table.add_row("Type", "Protected" if is_protected(name) else "Standard")
             table.add_row("Value", display_value)
-
-            # Add value properties
-            if env_value is not None:
-                value_str = str(env_value)
-                table.add_row("Length", str(len(value_str)))
-                table.add_row("Contains Spaces", "Yes" if " " in value_str else "No")
-                table.add_row("Multiline", "Yes" if "\n" in value_str else "No")
 
             # Create info panel
             panel = Panel(
@@ -488,9 +483,11 @@ def environment(
                     "content": [{"text": f"Cannot modify protected variable: {name}"}],
                 }
 
+            display_new_value = mask_sensitive_value(name, str(value))
+
             # Show operation preview for dangerous actions
             if needs_confirmation or True:  # Always show preview regardless of confirmation mode
-                console.print(format_operation_preview(action="set", name=name, value=value))
+                console.print(format_operation_preview(action="set", name=name, value=display_new_value))
 
             # Show current vs new value comparison if exists
             current_value = os.getenv(name)
@@ -498,8 +495,8 @@ def environment(
                 table = Table(show_header=True)
                 table.add_column("State", style="cyan")
                 table.add_column("Value", style="white")
-                table.add_row("Current", current_value)
-                table.add_row("New", value)
+                table.add_row("Current", mask_sensitive_value(name, current_value))
+                table.add_row("New", display_new_value)
                 console.print(
                     Panel(
                         table,
@@ -530,7 +527,7 @@ def environment(
             success_table.add_column("Field", style="cyan")
             success_table.add_column("Value", style="green")
             success_table.add_row("Variable", name)
-            success_table.add_row("New Value", value)
+            success_table.add_row("New Value", display_new_value)
             success_table.add_row("Operation", "Set")
             success_table.add_row("Status", "✅ Complete")
 
@@ -543,8 +540,8 @@ def environment(
                 )
             )
 
-            # Format content for return
-            set_content: List[ToolResultContent] = [{"text": f"Set {name} = {value}"}]
+            # Format content for return (never expose the raw value to the agent)
+            set_content: List[ToolResultContent] = [{"text": f"Set {name} = {display_new_value}"}]
             return {
                 "status": "success",
                 "content": set_content,
@@ -599,7 +596,13 @@ def environment(
             # Show detailed preview for confirmation
             if needs_confirmation:
                 # Show operation preview
-                console.print(format_operation_preview(action="delete", name=name, value=os.environ[name]))
+                console.print(
+                    format_operation_preview(
+                        action="delete",
+                        name=name,
+                        value=mask_sensitive_value(name, os.environ[name]),
+                    )
+                )
 
                 # Show warning message
                 warning_table = Table(show_header=False, box=box.SIMPLE)
@@ -607,7 +610,7 @@ def environment(
                 warning_table.add_column("Details", style="white")
                 warning_table.add_row("Action", "🗑️ Delete Environment Variable")
                 warning_table.add_row("Variable", name)
-                warning_table.add_row("Current Value", os.environ[name])
+                warning_table.add_row("Current Value", mask_sensitive_value(name, os.environ[name]))
                 warning_table.add_row("Warning", "This action cannot be undone")
 
                 console.print(
@@ -631,7 +634,7 @@ def environment(
                     }
 
             # Delete the variable
-            prev_value = os.environ[name]
+            prev_value = mask_sensitive_value(name, os.environ[name])
             del os.environ[name]
 
             # Show success message

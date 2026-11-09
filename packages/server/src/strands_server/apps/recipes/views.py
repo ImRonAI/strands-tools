@@ -41,6 +41,7 @@ from prefab_ui.rx import ERROR, EVENT, RESULT, STATE, Rx
 from pydantic import BaseModel
 
 from strands_server.apps.recipes.backends import Backend, ColumnSpec, Paging
+from strands_server.ui_components.styles import HOUSE_CSS
 
 INITIAL_STATE: dict[str, object] = {
     "rows": [],
@@ -203,6 +204,7 @@ def list_workspace(
     return PrefabApp(
         title=title,
         view=view,
+        css=[HOUSE_CSS],
         state=dict(INITIAL_STATE),
         on_mount=_refresh(list_backend, paging),
     )

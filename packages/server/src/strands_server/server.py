@@ -13,11 +13,13 @@ Mirrors the FastMCP 4.1.0 reference architecture:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import os
 import shutil
 import sys
 from pathlib import Path
+from typing import cast
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 for _extra_path in (
@@ -65,10 +67,13 @@ from starlette.responses import JSONResponse
 
 from strands_server.apps import ALL_APPS
 from strands_server.catalog_loader import register_catalog_on_operations
+from strands_server.operations import OperationsComposition
+from strands_server.orchestrator.main_orchestrator import MainOrchestrator
 from strands_server.runtime.approval_gate import ApprovalGate
 from strands_server.runtime.sandbox import prepare_prefab_sandbox_env
 from strands_server.runtime.tasks import build_tasks_extension, register_task_tools
 from strands_server.skills_provider import get_all_skill_roots
+from strands_server.ui_components import build_ui_server
 
 SERVER_NAME = "Strands Tools MCP"
 DEFAULT_MAX_TOOL_CALLS: int | None = None
@@ -99,6 +104,14 @@ Agent Skills can be discovered and executed in three complementary ways inside `
 - `graph`: Heterogeneous DAG orchestrator supporting `agent`, `create_harness`, `use_skill`, `swarm`, `workflow`, and `parallel` nodes.
 - `workflow`: Task-DAG orchestration with priorities and dependencies.
 - `swarm`: Autonomous handoff-based multi-agent team execution.
+
+## 4. Curated Host-Adaptive UI Components (`show_places`, `show_places_map`, `show_weather`, `show_comparison`, `show_comparison_profiles`)
+- Always prefer the curated root UI tools over free-form `generate_prefab_ui` when presenting:
+  - Businesses, healthcare providers, or facilities (`show_places`): renders host-adaptive cards with actions (`Directions`, `Call`, `Website`, `Book`/`Ask agent`), expandable `Details`, and a Shortlist bookmark tray with `Compare (n)`.
+  - Interactive maps with pinned locations (`show_places_map`): renders a MapLibre GL + OpenFreeMap vector map (`ui://strands-ui/places-map.html`) with numbered pins, interactive hover cards with working host actions, and a synced side list. Every pinned place requires `latitude` and `longitude` — if you only have a ZIP code or street address, web-search the ZIP code or address for coordinates before calling `show_places_map`. Never pass Google Places API results to `show_places_map`.
+  - Weather & forecasts (`show_weather`): server-side Google Weather API + Geocoding card (defaults to `units="imperial"` for °F and mph).
+  - 3-level comparison flow: `show_comparison` (Level-1 side-by-side table with `.sx-best` highlights, source links, and selectable `SuggestedField` chips) → `show_comparison_profiles` (Level-2/Level-3 rich profiles with fit-score `Ring`, strengths, watch-outs, key facts, and per-section/per-profile `Dig deeper` actions).
+- For any other custom UI built with `generate_prefab_ui`, load `skill://prefab-design-system/assets/house.css` (and `skill://prefab-design-system/SKILL.md`), pass `data={"house_css": ...}`, and apply `PrefabApp(css=[data["house_css"]])` so every component inherits the host workspace's colors, fonts, radii, and light/dark theme.
 """
 
 EXECUTE_DESCRIPTION = (
@@ -327,6 +340,8 @@ def build_operations(
     for domain_app in ALL_APPS:
         operations.add_provider(domain_app)
 
+    operations.mount(build_ui_server())
+
     # Add native FastMCP 4.1.0 interactive App providers (Approval, Choice, FileUpload with no artificial size/TTL limits)
     operations.add_provider(Approval())
     operations.add_provider(Choice())
@@ -339,6 +354,39 @@ def build_operations(
     )
 
     register_task_tools(operations)
+
+    # Mount all 14 domain sub-servers (`gov`, `devops`, `sec`, `device`, `research`, `bio`, `care`,
+    # `work`, `art`, `fin`, `omni`, `data`, `store`, `mem`) with FastMCP Namespace transforms
+    composition = OperationsComposition(
+        max_tool_calls=max_tool_calls,
+        mask_error_details=mask_error_details,
+        attach_skill_providers=False,
+    )
+    for ns, sub in composition.sub_servers.items():
+        operations.mount(sub, namespace=ns)
+
+    main_orchestrator = MainOrchestrator(composition=composition)
+
+    @operations.tool(
+        name="route_and_orchestrate_domains",
+        description=(
+            "Route a task prompt through the Strands Decider System-1 router across all 14 domains "
+            "and optionally execute the resulting multi-domain Strands GraphBuilder + A2AAgent workflow."
+        ),
+        tags={"orchestration", "moo", "decider", "a2a", "graph"},
+    )
+    async def route_and_orchestrate_domains(
+        task: str,
+        execute: bool = True,
+    ) -> dict[str, object]:
+        plan = await main_orchestrator.route_and_plan(task)
+        if not execute:
+            return plan.model_dump()
+        res = await main_orchestrator.execute_plan(plan, operations=operations)
+        return {
+            "plan": plan.model_dump(),
+            "execution_results": res,
+        }
 
     # Expose MCP resources (`skill://*/SKILL.md`, `skill://*/_manifest`, `skill://*/*`) and prompts as tools inside CodeMode
     operations.add_transform(ResourcesAsTools(operations))
@@ -424,7 +472,33 @@ def build_server(
         proxied_names = [ns for ns, _ in build_proxied_servers()]
         return JSONResponse({"status": "ready", "mounted_proxies": proxied_names})
 
+    root_moo = MainOrchestrator()
+
+    @server.custom_route("/v1/moo/route", methods=["POST"])
+    async def moo_route(request: Request) -> JSONResponse:
+        body: object = await request.json()
+        task_str = (
+            str(cast(Mapping[str, object], body).get("task", ""))
+            if isinstance(body, Mapping)
+            else ""
+        )
+        plan = await root_moo.route_and_plan(task_str)
+        return JSONResponse(plan.model_dump())
+
+    @server.custom_route("/v1/moo/execute", methods=["POST"])
+    async def moo_execute(request: Request) -> JSONResponse:
+        body: object = await request.json()
+        task_str = (
+            str(cast(Mapping[str, object], body).get("task", ""))
+            if isinstance(body, Mapping)
+            else ""
+        )
+        plan = await root_moo.route_and_plan(task_str)
+        res = await root_moo.execute_plan(plan)
+        return JSONResponse({"plan": plan.model_dump(), "execution_results": res})
+
     server.add_extension(tasks if tasks is not None else build_tasks_extension())
+    server.mount(build_ui_server())
     server.mount(
         build_operations(
             max_tool_calls=max_tool_calls,

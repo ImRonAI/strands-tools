@@ -15,8 +15,8 @@ from strands_server.apps.recipes import (
 )
 
 
-class PackJobRunnerForm(BaseModel):
-    action: str = "list"
+class PackSchedulerForm(BaseModel):
+    action: str = "list_jobs"
 
 
 COLUMNS = (
@@ -47,21 +47,21 @@ pack_tool_detail = register_detail_backend(
     static_args={"query": "strands_pack"},
 )
 pack_job_run = register_form_backend(
-    app, name="pack_job_run", tool="pack_runtime_job_runner", model=PackJobRunnerForm
+    app, name="pack_job_run", tool="local_scheduler", model=PackSchedulerForm
 )
 
 
 def workspace() -> PrefabApp:
     return list_workspace(
-        title="Strands Pack & Runtime Workspace (45 Tools + Approval & Job Runner)",
+        title="Strands Pack Workspace",
         list_backend=pack_tools_list,
         columns=COLUMNS,
         detail_backend=pack_tool_detail,
         detail_fields=(("text", "Details"),),
-        create_form=(PackJobRunnerForm, pack_job_run),
+        create_form=(PackSchedulerForm, pack_job_run),
         notes=(
-            "Includes all non-Google tools from strands-pack, YouTube tools, and runtime approval_handler & job_runner_handler.",
-            "Google Workspace/Gemini tools from strands-pack are excluded per specification.",
+            "Includes direct non-wrapper tools from strands-pack.",
+            "Google APIs are accessed directly via use_google and AWS APIs via use_aws.",
         ),
     )
 

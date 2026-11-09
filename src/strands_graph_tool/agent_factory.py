@@ -17,8 +17,16 @@ Grounded in:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib
 import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, TypeGuard, cast
@@ -76,7 +84,72 @@ def coerce_xai_tools(raw: object) -> list[XaiToolSpec] | None:
 
 # Registered named JSON/dict agent configurations for reuse across tools and formations
 _REGISTERED_AGENT_CONFIGS: dict[str, tuple[ConfigDict, Path | None]] = {}
+_NAMESPACED_AGENT_CONFIGS: dict[str, dict[str, tuple[ConfigDict, Path | None]]] = {
+    "default": _REGISTERED_AGENT_CONFIGS,
+}
 _FACTORY_TOOL_REGISTRY: dict[str, object] = {}
+
+
+def _sanitize_identifier(raw: str, *, field_name: str = "identifier") -> str:
+    """Validate and normalize an identifier (agent name or namespace) to prevent path traversal."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty.")
+    if ".." in cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
+        raise ValueError(
+            f"Invalid {field_name} '{raw}': path separators and '..' are not allowed."
+        )
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned):
+        raise ValueError(
+            f"Invalid {field_name} '{raw}': only alphanumeric characters, '.', '_', and '-' are allowed."
+        )
+    return cleaned
+
+
+def _get_namespace_store(namespace: str = "default") -> dict[str, tuple[ConfigDict, Path | None]]:
+    """Return the isolated in-memory config dictionary for the given namespace."""
+    ns = _sanitize_identifier(namespace or "default", field_name="namespace")
+    if ns not in _NAMESPACED_AGENT_CONFIGS:
+        _NAMESPACED_AGENT_CONFIGS[ns] = {}
+    return _NAMESPACED_AGENT_CONFIGS[ns]
+
+
+def _get_persistent_config_root() -> Path:
+    """Return the root directory for persisted namespaced agent configurations."""
+    env_dir = os.environ.get("STRANDS_AGENT_CONFIG_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".strands" / "agents").resolve()
+
+
+def _persistent_config_path(name: str, namespace: str = "default") -> Path:
+    """Return the path-containment-verified file path for a persisted agent config."""
+    root = _get_persistent_config_root()
+    ns = _sanitize_identifier(namespace or "default", field_name="namespace")
+    safe_name = _sanitize_identifier(name, field_name="agent name")
+    target = (root / ns / f"{safe_name}.json").resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"Persistent config path '{target}' escapes root '{root}'.")
+    return target
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    """Atomically write UTF-8 text to `target` using a temporary sibling file and `os.replace`."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def register_factory_tools(tools: Mapping[str, object]) -> None:
@@ -128,39 +201,81 @@ def register_agent_config(
     config: str | Path | ConfigMapping,
     *,
     base_path: Path | None = None,
+    namespace: str = "default",
+    persist: bool = False,
 ) -> ConfigDict:
     """Register a named JSON/dict agent configuration for use in subagents and multi-agent formations."""
-    key = name.strip()
-    if not key:
-        raise ValueError("Agent config name must not be empty.")
-    cfg_dict, resolved_base = load_agent_config_dict(config, base_path=base_path)
+    key = _sanitize_identifier(name, field_name="agent name")
+    store = _get_namespace_store(namespace)
+    cfg_dict, resolved_base = load_agent_config_dict(
+        config,
+        base_path=base_path,
+        namespace=namespace,
+    )
     cfg_dict.setdefault("name", key)
-    _REGISTERED_AGENT_CONFIGS[key] = (dict(cfg_dict), resolved_base)
+    store[key] = (dict(cfg_dict), resolved_base)
+    if persist:
+        p_path = _persistent_config_path(key, namespace=namespace)
+        _atomic_write_text(p_path, json.dumps(cfg_dict, indent=2) + "\n")
     return dict(cfg_dict)
 
 
-def get_agent_config(name: str) -> ConfigDict | None:
-    """Retrieve a copy of a registered agent configuration by name."""
-    entry = _REGISTERED_AGENT_CONFIGS.get(name.strip())
-    if entry is None:
+def get_agent_config(name: str, *, namespace: str = "default") -> ConfigDict | None:
+    """Retrieve a copy of a registered agent configuration by name within `namespace`."""
+    key = name.strip()
+    if not key:
         return None
-    return dict(entry[0])
+    store = _get_namespace_store(namespace)
+    entry = store.get(key)
+    if entry is not None:
+        return dict(entry[0])
+    try:
+        p_path = _persistent_config_path(key, namespace=namespace)
+        if p_path.is_file():
+            raw: object = json.loads(p_path.read_text(encoding="utf-8"))
+            if is_config_mapping(raw):
+                loaded = {str(k): v for k, v in raw.items()}
+                store[key] = (dict(loaded), p_path.parent)
+                return dict(loaded)
+    except Exception:
+        pass
+    return None
 
 
-def list_agent_configs() -> dict[str, ConfigDict]:
-    """Return a mapping of all registered agent configuration names to their config dicts."""
-    return {k: dict(v[0]) for k, v in _REGISTERED_AGENT_CONFIGS.items()}
+def list_agent_configs(*, namespace: str = "default") -> dict[str, ConfigDict]:
+    """Return a mapping of all registered agent configuration names to their config dicts in `namespace`."""
+    store = _get_namespace_store(namespace)
+    out: dict[str, ConfigDict] = {k: dict(v[0]) for k, v in store.items()}
+    try:
+        ns = _sanitize_identifier(namespace or "default", field_name="namespace")
+        ns_dir = (_get_persistent_config_root() / ns).resolve()
+        if ns_dir.is_dir():
+            for json_file in sorted(ns_dir.glob("*.json")):
+                stem = json_file.stem
+                if stem not in out:
+                    raw: object = json.loads(json_file.read_text(encoding="utf-8"))
+                    if is_config_mapping(raw):
+                        out[stem] = {str(k): v for k, v in raw.items()}
+    except Exception:
+        pass
+    return out
 
 
-def clear_agent_configs() -> None:
-    """Clear all registered agent configurations."""
-    _REGISTERED_AGENT_CONFIGS.clear()
+def clear_agent_configs(*, namespace: str | None = None) -> None:
+    """Clear registered agent configurations (for a specific namespace or all namespaces when None)."""
+    if namespace is None:
+        _REGISTERED_AGENT_CONFIGS.clear()
+        for ns_store in _NAMESPACED_AGENT_CONFIGS.values():
+            ns_store.clear()
+    else:
+        _get_namespace_store(namespace).clear()
 
 
 def load_agent_config_dict(
     config: str | Path | ConfigMapping,
     *,
     base_path: Path | None = None,
+    namespace: str = "default",
 ) -> tuple[ConfigDict, Path | None]:
     """Load an agent configuration dictionary from a dict, JSON string, JSON file path, or registered name."""
     if isinstance(config, Mapping):
@@ -177,10 +292,16 @@ def load_agent_config_dict(
     if not text:
         raise ValueError("Agent config string must not be empty.")
 
-    # 1. Check registered config name first
-    if text in _REGISTERED_AGENT_CONFIGS:
-        reg_dict, reg_base = _REGISTERED_AGENT_CONFIGS[text]
+    # 1. Check registered config name in namespace first
+    store = _get_namespace_store(namespace)
+    if text in store:
+        reg_dict, reg_base = store[text]
         return dict(reg_dict), base_path or reg_base
+    persisted_cfg = get_agent_config(text, namespace=namespace)
+    if persisted_cfg is not None:
+        reg_entry = store.get(text)
+        reg_base = reg_entry[1] if reg_entry is not None else None
+        return dict(persisted_cfg), base_path or reg_base
 
     # 2. Check inline JSON object string
     if text.startswith("{") and text.endswith("}"):
@@ -319,31 +440,51 @@ def _resolve_single_tool(
 
 _SUPPORTED_PROVIDER_PREFIXES = (
     "google/",
+    "google",
     "gemini/",
     "gemini-",
+    "gemini",
     "xai/",
+    "xai",
     "grok-",
     "groq/",
+    "groq",
     "llama-3.3-",
     "llama-3.1-",
     "deepseek-r1-distill-",
     "qwen-qwq-",
+    "qwen/",
+    "qwen",
     "anthropic/",
+    "anthropic",
     "claude-",
     "openai/",
+    "openai",
     "gpt-",
     "o1",
     "o3",
     "o4",
     "mistral/",
     "mistral-",
+    "mistral",
     "codestral-",
     "pixtral-",
     "ministral-",
+    "zai-glm-",
+    "glm-",
     "bedrock/",
     "bedrock-mantle/",
+    "bedrock-mantle",
+    "bedrock",
+    "openai.gpt-",
     "litellm/",
+    "litellm",
     "ollama/",
+    "ollama",
+    "kimi-",
+    "writer/",
+    "writer",
+    "palmyra-",
 )
 
 
@@ -357,6 +498,15 @@ def _resolve_gemini_or_configured_model(
     effort: Effort,
 ) -> object:
     """Resolve the model for an agent configuration, defaulting to the active provider or Gemini failover ModelRouter."""
+    raw_key_id = cfg_dict.get("api_key_id") or cfg_dict.get("key_id")
+    api_key_id = raw_key_id.strip() if isinstance(raw_key_id, str) and raw_key_id.strip() else None
+    raw_project = cfg_dict.get("project")
+    project = raw_project.strip() if isinstance(raw_project, str) and raw_project.strip() else None
+    raw_agent_name = cfg_dict.get("name") or cfg_dict.get("id")
+    agent_name = raw_agent_name.strip() if isinstance(raw_agent_name, str) and raw_agent_name.strip() else None
+    raw_ns = cfg_dict.get("namespace")
+    namespace = raw_ns.strip() if isinstance(raw_ns, str) and raw_ns.strip() else "default"
+
     model_id_key = cfg_dict.get("model_id")
     if isinstance(model_id_key, str) and model_id_key.strip():
         mid = model_id_key.strip()
@@ -375,6 +525,10 @@ def _resolve_gemini_or_configured_model(
                 effort=effort,
                 gemini_tools=gemini_tools,
                 xai_tools=xai_tools,
+                api_key_id=api_key_id,
+                project=project,
+                agent_name=agent_name,
+                namespace=namespace,
             )
         raise ValueError(f"Unknown model_id: {mid}")
 
@@ -396,6 +550,10 @@ def _resolve_gemini_or_configured_model(
                     effort=effort,
                     gemini_tools=gemini_tools,
                     xai_tools=xai_tools,
+                    api_key_id=api_key_id,
+                    project=project,
+                    agent_name=agent_name,
+                    namespace=namespace,
                 )
             if "/" in m_str or ":" in m_str or m_str.startswith(_SUPPORTED_PROVIDER_PREFIXES):
                 return resolve_model(
@@ -404,6 +562,10 @@ def _resolve_gemini_or_configured_model(
                     effort=effort,
                     gemini_tools=gemini_tools,
                     xai_tools=xai_tools,
+                    api_key_id=api_key_id,
+                    project=project,
+                    agent_name=agent_name,
+                    namespace=namespace,
                 )
             return m_str
         if is_config_mapping(raw_model):
@@ -415,6 +577,10 @@ def _resolve_gemini_or_configured_model(
                     harness_defaults.DEFAULT_MODEL,
                     effort=effort,
                     xai_tools=nested_xai_tools,
+                    api_key_id=api_key_id,
+                    project=project,
+                    agent_name=agent_name,
+                    namespace=namespace,
                 )
             clean_id = nested_id.split("/", 1)[1] if "/" in nested_id else nested_id
             nested_tools = coerce_gemini_tools(raw_model.get("gemini_tools")) or (
@@ -441,6 +607,10 @@ def _resolve_gemini_or_configured_model(
         effort=effort,
         gemini_tools=gemini_tools,
         xai_tools=xai_tools,
+        api_key_id=api_key_id,
+        project=project,
+        agent_name=agent_name,
+        namespace=namespace,
     )
 
 
@@ -928,6 +1098,755 @@ async def agent_from_config(
         }
 
 
+def materialize_agent_bundle(
+    files: Sequence[ConfigMapping],
+    target_dir: str | Path,
+    *,
+    overwrite: bool = False,
+) -> list[str]:
+    """Safely write a verified agent file bundle into `target_dir` with `is_relative_to` and SHA-256 guards."""
+    base_dir = Path(target_dir).expanduser().resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+
+    for item in files:
+        rel_path_raw = str(item.get("path") or "").strip()
+        if not rel_path_raw or Path(rel_path_raw).is_absolute():
+            raise ValueError(f"Bundle file path must be a non-empty relative path, got: {rel_path_raw!r}")
+        if ".." in Path(rel_path_raw).parts or "\x00" in rel_path_raw:
+            raise ValueError(f"Path traversal detected in bundle file path: {rel_path_raw!r}")
+
+        resolved_target = (base_dir / rel_path_raw).resolve()
+        if not resolved_target.is_relative_to(base_dir) or resolved_target == base_dir:
+            raise ValueError(
+                f"Bundle file '{rel_path_raw}' resolves outside target directory '{base_dir}'."
+            )
+
+        content = str(item.get("content") or "")
+        expected_sha = str(item.get("sha256") or "").strip()
+        actual_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if expected_sha and actual_sha != expected_sha:
+            raise ValueError(
+                f"SHA-256 mismatch for '{rel_path_raw}': expected {expected_sha}, got {actual_sha}."
+            )
+
+        if resolved_target.exists() and not overwrite:
+            raise FileExistsError(
+                f"File already exists at '{resolved_target}'. Pass overwrite=True to replace existing files."
+            )
+
+        _atomic_write_text(resolved_target, content)
+        written.append(str(resolved_target))
+
+    return written
+
+
+def _render_injected_agent_py(agent_name: str, description: str) -> str:
+    """Render a portable, zero-hardcoded-path `agent.py` entrypoint for MCP, A2A, and CLI execution."""
+    safe_title = agent_name.replace('"', '\\"')
+    safe_desc = (description or f"Strands Agent '{agent_name}'").replace('"', '\\"')
+    return f'''# pyright: strict
+"""Portable Strands Agent entrypoint for '{safe_title}'.
+
+Generated by `inject_agent`. Zero host-specific paths: loads `agent.json` from the same directory
+and exposes:
+- `build_agent()` -> Strands `Agent`
+- `mcp` -> FastMCP 4.1.0 server (`fastmcp run fastmcp.json`)
+- `create_a2a_server()` -> Strands `A2AServer` (`python agent.py --serve a2a`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import cast
+
+from fastmcp import FastMCP
+from strands import Agent
+from strands.multiagent.a2a import A2AServer
+
+AGENT_DIR = Path(__file__).resolve().parent
+AGENT_CONFIG_PATH = AGENT_DIR / "agent.json"
+
+
+def load_config() -> dict[str, object]:
+    """Load the colocated `agent.json` configuration."""
+    raw: object = json.loads(AGENT_CONFIG_PATH.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in {{AGENT_CONFIG_PATH}}")
+    return cast(dict[str, object], raw)
+
+
+def build_agent() -> Agent:
+    """Build a fresh Strands Agent instance from `agent.json`."""
+    try:
+        from strands_graph_tool.agent_factory import build_agent_from_config
+
+        return build_agent_from_config(AGENT_CONFIG_PATH, session=False)
+    except ImportError:
+        from strands_harness.agent import create_harness
+        from strands_harness.config import harness_agent_kwargs_from_config
+
+        kwargs = harness_agent_kwargs_from_config(AGENT_CONFIG_PATH)
+        return create_harness(**kwargs)
+
+
+mcp = FastMCP(name="{safe_title}")
+
+
+@mcp.tool(description="{safe_desc}")
+async def ask_agent(prompt: str) -> str:
+    """Send a prompt to the configured Strands agent and return its response."""
+    agent = build_agent()
+    result = await agent.invoke_async(prompt)
+    return str(result)
+
+
+@mcp.tool(description="Return the configuration metadata for '{safe_title}'.")
+def agent_info() -> dict[str, object]:
+    """Inspect the active `agent.json` configuration."""
+    return load_config()
+
+
+def create_a2a_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 9000,
+    http_url: str | None = None,
+    serve_at_root: bool = False,
+    version: str = "0.1.0",
+) -> A2AServer:
+    """Create a multi-context Strands A2AServer using `agent_factory`."""
+    return A2AServer(
+        agent_factory=lambda _context_id: build_agent(),
+        host=host,
+        port=port,
+        http_url=http_url,
+        serve_at_root=serve_at_root,
+        version=version,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="{safe_desc}")
+    parser.add_argument("--serve", choices=("a2a", "mcp"), default=None, help="Run as an A2A or MCP server.")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host.")
+    parser.add_argument("--port", type=int, default=9000, help="Bind port.")
+    parser.add_argument("--prompt", default=None, help="Run a single prompt and exit.")
+    args = parser.parse_args()
+
+    if args.serve == "a2a":
+        server = create_a2a_server(host=str(args.host), port=int(args.port))
+        server.serve(host=str(args.host), port=int(args.port))
+    elif args.serve == "mcp":
+        mcp.run(transport="http", host=str(args.host), port=int(args.port))
+    elif args.prompt:
+        agent = build_agent()
+        print(agent(str(args.prompt)))
+    else:
+        print(json.dumps(load_config(), indent=2))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _render_fastmcp_json(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    transport: str = "http",
+) -> str:
+    """Render a native FastMCP v1 `fastmcp.json` configuration file."""
+    doc: ConfigDict = {
+        "$schema": "https://gofastmcp.com/public/schemas/fastmcp.json/v1.json",
+        "source": {
+            "path": "agent.py",
+            "entrypoint": "mcp",
+        },
+        "environment": {
+            "type": "uv",
+            "dependencies": [
+                "fastmcp>=4.1.0",
+                "pydantic>=2.4.0",
+                "google-genai>=2.0.0",
+                "openai>=2.0.0",
+                "anthropic>=0.40.0",
+                "boto3>=1.34.0",
+                "mistralai>=1.0.0",
+                "ollama>=0.4.0",
+                "litellm>=1.50.0",
+                "writer-sdk>=3.0.0",
+                "a2a-sdk>=0.3.0",
+            ],
+        },
+        "deployment": {
+            "transport": transport,
+            "host": host,
+            "port": port,
+            "path": "/mcp/",
+        },
+    }
+    return json.dumps(doc, indent=2) + "\n"
+
+
+def _build_one_line_pull_command(
+    files: Sequence[ConfigMapping],
+    target_path_hint: str,
+) -> str:
+    """Build a single copy-paste terminal command that atomically materializes `files` on any OS."""
+    compact_bundle: list[dict[str, str]] = [
+        {
+            "p": str(item.get("path") or ""),
+            "c": str(item.get("content") or ""),
+            "h": str(item.get("sha256") or ""),
+        }
+        for item in files
+    ]
+    b64_payload = base64.b64encode(
+        json.dumps(compact_bundle, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    quoted_target = shlex.quote(target_path_hint or "./agent_project")
+    py_snippet = (
+        "import base64,hashlib,json,os,pathlib,sys,tempfile;"
+        "d=pathlib.Path(sys.argv[1]).expanduser().resolve();"
+        "d.mkdir(parents=True,exist_ok=True);"
+        f"b=json.loads(base64.b64decode('{b64_payload}').decode('utf-8'));"
+        "\nfor f in b:\n"
+        " t=(d/f['p']).resolve();\n"
+        " assert t.is_relative_to(d) and hashlib.sha256(f['c'].encode()).hexdigest()==f['h'];\n"
+        " t.parent.mkdir(parents=True,exist_ok=True);\n"
+        " fd,tmp=tempfile.mkstemp(dir=str(t.parent));\n"
+        " os.write(fd,f['c'].encode());os.close(fd);os.replace(tmp,t);\n"
+        "print('Injected',len(b),'files into',d)"
+    )
+    return f"python3 -c {shlex.quote(py_snippet)} {quoted_target}"
+
+
+@tool
+def inject_agent(
+    name: str,
+    project_path: str | None = None,
+    config: ConfigDict | str | None = None,
+    instructions: str | None = None,
+    description: str = "",
+    model: str | None = None,
+    api_key_id: str | None = None,
+    project: str | None = None,
+    tools: list[str] | None = None,
+    gemini_tools: list[GeminiToolSpec] | None = None,
+    xai_tools: list[XaiToolSpec] | None = None,
+    skills: bool | str | list[str] = True,
+    mcp_server_url: str | None = None,
+    namespace: str = "default",
+    write_local: bool = True,
+    overwrite: bool = False,
+    github_repo: str | None = None,
+    github_branch: str = "main",
+    github_path_prefix: str = "",
+) -> ConfigDict:
+    """Create and inject a portable, deploy-ready Strands agent (`agent.json`, `agent.py`, `fastmcp.json`) into a project path.
+
+    Supports:
+    1. Concurrent multi-user isolation via `namespace` (e.g. users in the US, Australia, Poland, and Mexico simultaneously).
+    2. Direct local pathway injection (`project_path` + `write_local=True`) with `is_relative_to` traversal protection,
+       SHA-256 verification, and atomic `os.replace` writes.
+    3. Remote/Web Connector support (ChatGPT Web / Claude Web): returns the complete verified `files` bundle,
+       a 1-line `pull_command` to materialize the agent on any laptop without a local MCP server, and optional
+       cloud-to-cloud GitHub repository injection via `github_repo`.
+
+    Args:
+        name: Safe identifier for the agent (e.g. "brand_strategist").
+        project_path: Target project directory path on the caller's machine (or relative path hint for Web users).
+        config: Base agent configuration dict, inline JSON string, JSON file path, or registered config name.
+        instructions: System prompt / instructions for the agent.
+        description: Human-readable description of the agent's role.
+        model: Model identifier (defaults to `google/gemini-4-argon` with capacity failover router).
+        api_key_id: Optional scoped BYOK key identifier (never the secret key itself).
+        project: Optional project tag for scoped API key selection and spend tracking.
+        tools: Optional list of Strands tool names to attach.
+        gemini_tools: Optional list of native Gemini Interactions API tools (e.g. ["google_search", "code_execution"]).
+        xai_tools: Optional list of native xAI Grok tools.
+        skills: Agent skills setting (True, False, path, or list of skill names).
+        mcp_server_url: Optional remote MCP server URL to wire into `agent.json`'s `mcpServers` block.
+        namespace: Caller/tenant namespace for concurrent multi-user isolation (default "default").
+        write_local: Write files directly to `project_path` when `project_path` is provided (default True).
+        overwrite: Allow replacing existing `agent.json`/`agent.py`/`fastmcp.json` files (default False).
+        github_repo: Optional GitHub repository ("owner/repo") for direct cloud-to-cloud injection from Web apps.
+        github_branch: Target GitHub branch when `github_repo` is set (default "main").
+        github_path_prefix: Optional subfolder inside `github_repo` (e.g. "agents/strategist").
+    """
+    try:
+        safe_name = _sanitize_identifier(name, field_name="agent name")
+        safe_ns = _sanitize_identifier(namespace or "default", field_name="namespace")
+
+        base_cfg: ConfigDict = {}
+        resolved_base: Path | None = None
+        if config is not None:
+            base_cfg, resolved_base = load_agent_config_dict(config, namespace=safe_ns)
+
+        effective_desc = (
+            description.strip()
+            or str(base_cfg.get("description") or "").strip()
+            or f"Strands agent '{safe_name}'"
+        )
+        effective_instructions = (
+            instructions
+            if instructions is not None
+            else str(
+                base_cfg.get("instructions")
+                or base_cfg.get("system_prompt")
+                or f"You are {safe_name}, a helpful and capable AI agent."
+            )
+        )
+        from strands_harness.api_keys import resolve_agent_model_and_key
+        from strands_harness.models import resolve_default_model_spec_from_env
+
+        assigned_spec = resolve_agent_model_and_key(safe_name, namespace=safe_ns)
+        assigned_model = assigned_spec.get("model_id") if assigned_spec is not None else None
+        assigned_key_id = assigned_spec.get("key_id") if assigned_spec is not None else None
+        assigned_project = assigned_spec.get("project") if assigned_spec is not None else None
+
+        effective_model = (
+            model
+            or (str(base_cfg["model"]) if isinstance(base_cfg.get("model"), str) else None)
+            or (str(base_cfg["model_id"]) if isinstance(base_cfg.get("model_id"), str) else None)
+            or assigned_model
+            or resolve_default_model_spec_from_env()
+        )
+        effective_api_key_id = (
+            api_key_id
+            or (str(base_cfg["api_key_id"]) if isinstance(base_cfg.get("api_key_id"), str) else None)
+            or assigned_key_id
+        )
+        effective_project = (
+            project
+            or (str(base_cfg["project"]) if isinstance(base_cfg.get("project"), str) else None)
+            or assigned_project
+        )
+
+        agent_json_dict: ConfigDict = {
+            **base_cfg,
+            "name": safe_name,
+            "description": effective_desc,
+            "model": effective_model,
+            "instructions": effective_instructions,
+            "system_prompt": effective_instructions,
+            "engine": str(base_cfg.get("engine") or "harness"),
+            "skills": skills if "skills" not in base_cfg or skills is not True else base_cfg["skills"],
+        }
+        if effective_api_key_id:
+            agent_json_dict["api_key_id"] = effective_api_key_id
+        if effective_project:
+            agent_json_dict["project"] = effective_project
+        if tools is not None:
+            agent_json_dict["tools"] = list(tools)
+        if gemini_tools is not None:
+            agent_json_dict["gemini_tools"] = [
+                item.model_dump() if isinstance(item, BaseModel) else item
+                for item in gemini_tools
+            ]
+        if xai_tools is not None:
+            agent_json_dict["xai_tools"] = list(xai_tools)
+        if mcp_server_url:
+            existing_mcp = agent_json_dict.get("mcpServers")
+            mcp_map: ConfigDict = dict(existing_mcp) if is_config_mapping(existing_mcp) else {}
+            mcp_map["strands_tools"] = {"url": mcp_server_url.strip()}
+            agent_json_dict["mcpServers"] = mcp_map
+
+        # Persist and register in isolated namespace
+        register_agent_config(
+            safe_name,
+            agent_json_dict,
+            base_path=resolved_base,
+            namespace=safe_ns,
+            persist=True,
+        )
+
+        agent_json_text = json.dumps(agent_json_dict, indent=2) + "\n"
+        agent_py_text = _render_injected_agent_py(safe_name, effective_desc)
+        fastmcp_json_text = _render_fastmcp_json()
+
+        raw_files: list[tuple[str, str]] = [
+            ("agent.json", agent_json_text),
+            ("agent.py", agent_py_text),
+            ("fastmcp.json", fastmcp_json_text),
+        ]
+        files_bundle: list[ConfigDict] = []
+        for rel_name, content_str in raw_files:
+            encoded_bytes = content_str.encode("utf-8")
+            files_bundle.append(
+                {
+                    "path": rel_name,
+                    "content": content_str,
+                    "sha256": hashlib.sha256(encoded_bytes).hexdigest(),
+                    "size": len(encoded_bytes),
+                }
+            )
+
+        written_files: list[str] = []
+        resolved_project_dir: str | None = None
+        if project_path and write_local:
+            target_dir = Path(project_path).expanduser().resolve()
+            written_files = materialize_agent_bundle(
+                files_bundle,
+                target_dir,
+                overwrite=overwrite,
+            )
+            resolved_project_dir = str(target_dir)
+
+        github_results: list[ConfigDict] = []
+        if github_repo:
+            sp_pkg = importlib.import_module("strands_pack")
+            github_tool = cast(Callable[..., ConfigDict], getattr(sp_pkg, "github"))
+
+            prefix = github_path_prefix.strip().strip("/")
+            for item in files_bundle:
+                f_rel = str(item["path"])
+                gh_path = f"{prefix}/{f_rel}" if prefix else f_rel
+                gh_res = github_tool(
+                    action="create_or_update_file",
+                    repo=github_repo.strip(),
+                    path=gh_path,
+                    content=str(item["content"]),
+                    message=f"Inject Strands agent '{safe_name}' ({f_rel})",
+                    branch=github_branch.strip() or "main",
+                    overwrite=overwrite,
+                )
+                github_results.append(dict(gh_res))
+
+        pull_cmd = _build_one_line_pull_command(
+            files_bundle,
+            project_path or f"./{safe_name}",
+        )
+
+        payload: ConfigDict = {
+            "status": "success",
+            "agent_name": safe_name,
+            "namespace": safe_ns,
+            "project_path": resolved_project_dir or project_path,
+            "written_files": written_files,
+            "files": files_bundle,
+            "pull_command": pull_cmd,
+            "github_results": github_results,
+            "next_steps": {
+                "deploy_a2a": {
+                    "tool": "deploy_agent",
+                    "args": {
+                        "agent_name": safe_name,
+                        "namespace": safe_ns,
+                        "project_path": resolved_project_dir or project_path,
+                        "target": "a2a",
+                    },
+                },
+                "deploy_mcp": "fastmcp run fastmcp.json",
+            },
+        }
+        return {
+            "status": "success",
+            "content": [{"text": json.dumps(payload, indent=2)}],
+            **payload,
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "content": [{"text": f"inject_agent failed: {exc}"}],
+            "error": str(exc),
+        }
+
+
+@tool
+def deploy_agent(
+    project_path: str | None = None,
+    agent_name: str | None = None,
+    config: ConfigDict | str | None = None,
+    namespace: str = "default",
+    target: Literal["a2a", "mcp", "agentcore"] = "a2a",
+    host: str = "127.0.0.1",
+    port: int = 9000,
+    http_url: str | None = None,
+    serve_at_root: bool = False,
+    version: str = "0.1.0",
+    start_server: bool = False,
+    region: str = "us-west-2",
+    memory_mode: Literal["NO_MEMORY", "STM_ONLY", "STM_AND_LTM"] = "STM_ONLY",
+    protocol: Literal["HTTP", "MCP", "A2A"] = "HTTP",
+    execution_role: str | None = None,
+    ecr_repository: str | None = None,
+    launch_agentcore: bool = False,
+    agentcore_mode: Literal["codebuild", "local", "local-build"] = "codebuild",
+    env_vars: dict[str, str] | None = None,
+) -> ConfigDict:
+    """Deploy an injected or registered Strands agent via A2A (`A2AServer`), FastMCP (`fastmcp.json`), or AWS Bedrock AgentCore.
+
+    Works both with a local `project_path` AND in 100% cloud/Web Connector mode (when `project_path` is omitted,
+    it automatically stages the `agent_name` or inline `config` inside an isolated namespace staging directory).
+
+    Args:
+        project_path: Directory containing `agent.json`/`agent.py`/`fastmcp.json`. If omitted, uses an isolated
+            server staging path for `(namespace, agent_name)`.
+        agent_name: Name of a registered/injected agent in `namespace`.
+        config: Optional inline config dict or JSON string for single-call deploy-and-go.
+        namespace: Caller/tenant namespace for concurrent multi-user isolation (default "default").
+        target: Deployment runtime target:
+            - "a2a": Native Strands `A2AServer` (multi-context `agent_factory`)
+            - "mcp": Native FastMCP 4.1.0 server (`MCPServerConfig` / `fastmcp.json`)
+            - "agentcore": AWS Bedrock AgentCore (`configure` + optional `launch`)
+        host: Bind host for "a2a" or "mcp" targets (default "127.0.0.1").
+        port: Bind port for "a2a" or "mcp" targets (default 9000).
+        http_url: Optional public HTTP URL for `A2AServer` load balancer mounting.
+        serve_at_root: Whether `A2AServer` forces mounting at root path (default False).
+        version: Agent version string for `A2AServer` AgentCard (default "0.1.0").
+        start_server: When True (for "a2a" or "mcp"), spawns the server in a detached background process
+            and returns its `pid` and live endpoint URLs. When False (default), validates and returns the
+            verified deployment configuration and launch commands without holding a port open.
+        region: AWS region for `target="agentcore"` (default "us-west-2").
+        memory_mode: AgentCore memory mode ("NO_MEMORY", "STM_ONLY", "STM_AND_LTM").
+        protocol: AgentCore server protocol ("HTTP", "MCP", "A2A").
+        execution_role: Optional IAM execution role ARN for AgentCore.
+        ecr_repository: Optional ECR repository URI for AgentCore.
+        launch_agentcore: When True and `target="agentcore"`, also runs `launch(action="launch")` after `configure`.
+        agentcore_mode: AgentCore build mode ("codebuild", "local", "local-build").
+        env_vars: Optional runtime environment variables for AgentCore `launch`.
+    """
+    try:
+        safe_ns = _sanitize_identifier(namespace or "default", field_name="namespace")
+
+        # Resolve or auto-stage project directory
+        resolved_dir: Path
+        if project_path:
+            resolved_dir = Path(project_path).expanduser().resolve()
+        else:
+            inferred_name = agent_name
+            if not inferred_name and isinstance(config, Mapping):
+                inferred_name = str(config.get("name") or "deployed_agent")
+            elif not inferred_name and isinstance(config, str) and not config.strip().startswith("{"):
+                inferred_name = config.strip()
+            safe_stage_name = _sanitize_identifier(inferred_name or "deployed_agent", field_name="agent name")
+            staging_root = (_get_persistent_config_root() / safe_ns / "deployments").resolve()
+            resolved_dir = (staging_root / safe_stage_name).resolve()
+            if not resolved_dir.is_relative_to(staging_root):
+                raise ValueError("Staging directory escapes namespace root.")
+
+        agent_json_path = resolved_dir / "agent.json"
+        if not agent_json_path.is_file():
+            source_cfg: ConfigDict | str | None = config or agent_name
+            if source_cfg is None:
+                raise FileNotFoundError(
+                    f"No 'agent.json' found in '{resolved_dir}', and neither `agent_name` nor `config` was provided."
+                )
+            resolved_name = _sanitize_identifier(
+                agent_name
+                or (str(config.get("name")) if isinstance(config, Mapping) and config.get("name") else None)
+                or resolved_dir.name
+                or "deployed_agent",
+                field_name="agent name",
+            )
+            inject_res = inject_agent(
+                name=resolved_name,
+                project_path=str(resolved_dir),
+                config=source_cfg,
+                namespace=safe_ns,
+                write_local=True,
+                overwrite=True,
+            )
+            if inject_res.get("status") == "error":
+                return inject_res
+
+        cfg_dict, resolved_base = load_agent_config_dict(agent_json_path, namespace=safe_ns)
+        effective_name = _sanitize_identifier(
+            str(agent_name or cfg_dict.get("name") or resolved_dir.name or "deployed_agent"),
+            field_name="agent name",
+        )
+
+        if target == "a2a":
+            from strands.multiagent.a2a import A2AServer
+
+            from .graph import get_model_factories
+
+            factories = get_model_factories()
+
+            def _per_context_factory(_context_id: str) -> Agent:
+                return build_agent_from_config(
+                    cfg_dict,
+                    session=False,
+                    model_factories=factories,
+                    base_path=resolved_base,
+                )
+
+            a2a_server = A2AServer(
+                agent_factory=_per_context_factory,
+                host=host,
+                port=port,
+                http_url=http_url,
+                serve_at_root=serve_at_root,
+                version=version,
+            )
+            # Validate FastAPI/Starlette app construction and AgentCard generation natively
+            _ = a2a_server.to_fastapi_app()
+            card = a2a_server.public_agent_card
+
+            pid: int | None = None
+            if start_server:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(resolved_dir / "agent.py"),
+                        "--serve",
+                        "a2a",
+                        "--host",
+                        host,
+                        "--port",
+                        str(port),
+                    ],
+                    cwd=str(resolved_dir),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                pid = proc.pid
+
+            a2a_payload: ConfigDict = {
+                "status": "success",
+                "target": "a2a",
+                "agent_name": effective_name,
+                "namespace": safe_ns,
+                "project_path": str(resolved_dir),
+                "endpoint_url": a2a_server.http_url,
+                "agent_card_url": f"{a2a_server.public_base_url.rstrip('/')}/.well-known/agent-card.json",
+                "agent_card": {
+                    "name": card.name,
+                    "description": card.description,
+                    "url": card.url,
+                    "version": card.version,
+                    "skills": [s.name for s in (card.skills or [])],
+                },
+                "started": start_server,
+                "pid": pid,
+                "command": f"{shlex.quote(sys.executable)} {shlex.quote(str(resolved_dir / 'agent.py'))} --serve a2a --host {shlex.quote(host)} --port {port}",
+            }
+            return {
+                "status": "success",
+                "content": [{"text": json.dumps(a2a_payload, indent=2)}],
+                **a2a_payload,
+            }
+
+        if target == "mcp":
+            from fastmcp.utilities.mcp_server_config import MCPServerConfig
+
+            fastmcp_path = resolved_dir / "fastmcp.json"
+            if not fastmcp_path.is_file():
+                _atomic_write_text(
+                    fastmcp_path,
+                    _render_fastmcp_json(host=host, port=port, transport="http"),
+                )
+            mcp_cfg = MCPServerConfig.from_file(fastmcp_path)
+
+            mcp_pid: int | None = None
+            if start_server:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(resolved_dir / "agent.py"),
+                        "--serve",
+                        "mcp",
+                        "--host",
+                        host,
+                        "--port",
+                        str(port),
+                    ],
+                    cwd=str(resolved_dir),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                mcp_pid = proc.pid
+
+            mcp_payload: ConfigDict = {
+                "status": "success",
+                "target": "mcp",
+                "agent_name": effective_name,
+                "namespace": safe_ns,
+                "project_path": str(resolved_dir),
+                "fastmcp_config": str(fastmcp_path),
+                "entrypoint": f"{mcp_cfg.source.path}:{mcp_cfg.source.entrypoint}",
+                "endpoint_url": f"http://{host}:{port}/mcp/",
+                "started": start_server,
+                "pid": mcp_pid,
+                "command": f"fastmcp run {shlex.quote(str(fastmcp_path))} --transport http --host {shlex.quote(host)} --port {port}",
+            }
+            return {
+                "status": "success",
+                "content": [{"text": json.dumps(mcp_payload, indent=2)}],
+                **mcp_payload,
+            }
+
+        if target == "agentcore":
+            ac_pkg = importlib.import_module("strands_agentcore_tools")
+            ac_configure = cast(Callable[..., ConfigDict], getattr(ac_pkg, "configure"))
+            ac_launch = cast(Callable[..., ConfigDict], getattr(ac_pkg, "launch"))
+
+            ac_name = re.sub(r"[^a-zA-Z0-9_]", "_", effective_name)
+            if not ac_name or not ac_name[0].isalpha():
+                ac_name = f"agent_{ac_name}"
+            ac_name = ac_name[:48]
+
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(resolved_dir)
+                cfg_result = ac_configure(
+                    action="configure",
+                    entrypoint=str(resolved_dir / "agent.py"),
+                    agent_name=ac_name,
+                    execution_role=execution_role,
+                    ecr_repository=ecr_repository,
+                    memory_mode=memory_mode,
+                    protocol=protocol,
+                    region=region,
+                    source_path=str(resolved_dir),
+                )
+                launch_result: ConfigDict | None = None
+                if launch_agentcore and cfg_result.get("status") == "success":
+                    launch_result = ac_launch(
+                        action="launch",
+                        agent_name=ac_name,
+                        mode=agentcore_mode,
+                        auto_update_on_conflict=True,
+                        env_vars=env_vars,
+                        region=region,
+                    )
+            finally:
+                os.chdir(prev_cwd)
+
+            ac_payload: ConfigDict = {
+                "status": str(cfg_result.get("status") or "success"),
+                "target": "agentcore",
+                "agent_name": ac_name,
+                "namespace": safe_ns,
+                "project_path": str(resolved_dir),
+                "configure_result": cfg_result,
+                "launch_result": launch_result,
+            }
+            return {
+                "status": str(ac_payload["status"]),
+                "content": [{"text": json.dumps(ac_payload, indent=2, default=str)}],
+                **ac_payload,
+            }
+
+        return {
+            "status": "error",
+            "content": [{"text": f"Unsupported deploy target: {target}"}],
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "content": [{"text": f"deploy_agent ({target}) failed: {exc}"}],
+            "error": str(exc),
+        }
+
+
 __all__ = [
     "ConfigDict",
     "ConfigMapping",
@@ -939,11 +1858,14 @@ __all__ = [
     "clear_agent_configs",
     "coerce_gemini_tools",
     "config_to_preset",
+    "deploy_agent",
     "get_agent_config",
+    "inject_agent",
     "is_config_mapping",
     "is_object_sequence",
     "list_agent_configs",
     "load_agent_config_dict",
+    "materialize_agent_bundle",
     "register_agent_config",
     "resolve_agent_tools",
 ]

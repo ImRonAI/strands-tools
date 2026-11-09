@@ -1,6 +1,15 @@
 """Strands harness: a preconfigured, opinionated Strands agent in one call."""
 
 from strands_harness.agent import create_harness
+from strands_harness.api_keys import (
+    PROVIDER_CONSOLE_SPECS,
+    add_provider_api_key,
+    assign_agent_to_provider_key,
+    list_provider_api_keys,
+    remove_provider_api_key,
+    resolve_agent_model_and_key,
+    resolve_provider_api_key,
+)
 from strands_harness.config import (
     DEFAULT_HARNESS_AGENT_CONFIG,
     define_harness_agent_config,
@@ -72,4 +81,11 @@ __all__ = [
     "resolve_memory",
     "supports_thinking",
     "supports_web_search",
+    "PROVIDER_CONSOLE_SPECS",
+    "add_provider_api_key",
+    "assign_agent_to_provider_key",
+    "list_provider_api_keys",
+    "remove_provider_api_key",
+    "resolve_agent_model_and_key",
+    "resolve_provider_api_key",
 ]

@@ -14,6 +14,7 @@ instance can't be honored (its provider is unknown), so a warning is logged.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import re
@@ -26,9 +27,30 @@ from strands.models.gemini_interactions import GeminiInteractionsModel, _is_capa
 from strands.types.exceptions import ModelThrottledException
 
 from strands_harness import defaults
+from strands_harness.api_keys import resolve_agent_model_and_key, resolve_provider_api_key
 from strands_harness.types.agent import Effort
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_KEY_CONTEXT: contextvars.ContextVar[tuple[str | None, str | None, str | None, str]] = (
+    contextvars.ContextVar(
+        "_ACTIVE_KEY_CONTEXT",
+        default=(None, None, None, "default"),
+    )
+)
+
+
+def _scoped_api_key(provider: str, model_id: str, *, only_scoped: bool = False) -> str | None:
+    api_key_id, project, agent_name, namespace = _ACTIVE_KEY_CONTEXT.get()
+    return resolve_provider_api_key(
+        provider,
+        model_id=model_id,
+        api_key_id=api_key_id,
+        project=project,
+        agent_name=agent_name,
+        namespace=namespace,
+        only_scoped=only_scoped,
+    )
 
 _ANTHROPIC_MAX_TOKENS = 32_000
 # Claude calls the search directly (not from code execution), so results come back as citations
@@ -45,6 +67,7 @@ _CLAUDE_MAX_TOKENS = {
     "claude-sonnet-": 128_000,
     "claude-haiku-": 128_000,
     "claude-fable-": 128_000,
+    "claude-mythos-": 128_000,
 }
 _CLAUDE_MAX_TOKENS_BY_VERSION = (
     ("claude-opus-4-5", 64_000),
@@ -67,14 +90,19 @@ def _claude_max_tokens(model_id: str) -> int | None:
 # so the summarizer shares its credentials.
 _WEB_FETCH_MODELS = {
     "bedrock": "global.anthropic.claude-haiku-4-5-20251001-v1:0",
-    "bedrock-mantle": "openai.gpt-5.6-luna",
+    "bedrock-mantle": "openai.gpt-6.1-sol",
     "anthropic": "claude-haiku-4-5-20251001",
     "openai": "gpt-5.6-luna",
     "google": "gemini-3.5-flash-lite",
-    "mistral": "mistral-small-latest",
+    "mistral": "zai-glm-5-3-flash",
     "xai": "grok-4.7-fast",
-    "groq": "llama-3.1-8b-instant",
+    "groq": "qwen/qwen3.8-27b",
+    "writer": "palmyra-x6",
 }
+
+PROVIDER_DEFAULT_MODELS: dict[str, str] = defaults.PROVIDER_DEFAULT_MODELS
+PROVIDER_FALLBACK_MODELS: dict[str, tuple[str, ...]] = defaults.PROVIDER_FALLBACK_MODELS
+PROVIDER_MODELS: dict[str, tuple[str, ...]] = defaults.PROVIDER_MODELS
 
 # Providers whose endpoint can be repointed by an env var. A non-default endpoint publishes its
 # own model list, so the vended small summarizer is not guaranteed to exist on it.
@@ -83,9 +111,10 @@ _CUSTOM_ENDPOINT_VARS = {
     "openai": "OPENAI_BASE_URL",
     "xai": "XAI_BASE_URL",
     "groq": "GROQ_BASE_URL",
+    "writer": "WRITER_BASE_URL",
 }
 
-_BEDROCK_REGION_PREFIXES = ("global.", "apac.", "us.", "eu.", "au.", "jp.")
+_BEDROCK_REGION_PREFIXES = ("global.", "apac.", "us.", "eu.", "au.", "jp.", "in.", "us-gov.")
 
 # Small regional summarizer per Bedrock model family, keyed by family prefix. These ids are served
 # regionally, so unlike the OpenAI-on-Bedrock case no inference-profile prefix is carried over.
@@ -260,7 +289,7 @@ def _bedrock_levels(model_id: str) -> tuple[str, ...]:
         return _ANTHROPIC_LEVELS if _claude_thinking_mode(family) is not None else ()
     if family.startswith("amazon.nova-2"):
         return _BEDROCK_NOVA_LEVELS
-    if family.startswith("openai.gpt-5.6-") or family == "openai.gpt-6-astra":
+    if family.startswith(("openai.gpt-5.6-", "openai.gpt-6.", "openai.gpt-6-")):
         return _BEDROCK_GPT_LEVELS
     if family.startswith("openai.gpt-oss-"):
         return _BEDROCK_GPT_OSS_LEVELS
@@ -289,7 +318,7 @@ def _bedrock_thinking(model_id: str, effort: str | None) -> dict[str, Any] | Non
         return _claude_thinking_block(family, effort, _claude_max_tokens(model_id) or _ANTHROPIC_MAX_TOKENS)
     if family.startswith("amazon.nova-2"):
         return {"reasoningConfig": {"type": "enabled", "maxReasoningEffort": effort}}
-    if family.startswith("openai.gpt-5.6-") or family == "openai.gpt-6-astra":
+    if family.startswith(("openai.gpt-5.6-", "openai.gpt-6.", "openai.gpt-6-")):
         return {"reasoning": {"effort": effort}}
     if family.startswith("openai.gpt-oss-"):
         return {"reasoning_effort": effort}
@@ -327,6 +356,9 @@ def _anthropic(model_id: str, effort: str | None, web_search: bool, caching: boo
         # Caches the tool definitions plus a cache point on the last user message; the system
         # prompt is cached automatically. Mirrors the Bedrock builder.
         extra["cache_config"] = CacheConfig(strategy="auto", tools_ttl=True)
+    scoped_key = _scoped_api_key("anthropic", model_id, only_scoped=True)
+    if scoped_key:
+        extra["client_args"] = {"api_key": scoped_key}
     return AnthropicModel(model_id=model_id, max_tokens=max_tokens, **extra)
 
 
@@ -340,6 +372,12 @@ def _openai(model_id: str, effort: str | None, web_search: bool, caching: bool) 
     # The Responses API merges built-in tools carried in ``params`` with the agent's function tools.
     if web_search:
         params["tools"] = [{"type": "web_search"}]
+    scoped_key = _scoped_api_key("openai", model_id, only_scoped=True)
+    client_args = {"api_key": scoped_key} if scoped_key else None
+    if params and client_args:
+        return OpenAIResponsesModel(client_args=client_args, model_id=model_id, params=params)
+    if client_args:
+        return OpenAIResponsesModel(client_args=client_args, model_id=model_id)
     if params:
         return OpenAIResponsesModel(model_id=model_id, params=params)
     return OpenAIResponsesModel(model_id=model_id)
@@ -397,9 +435,15 @@ def _gemini(
     if tools_list:
         config_kwargs["gemini_tools"] = tools_list
 
+    effective_client_args = client_args
+    if effective_client_args is None:
+        scoped_key = _scoped_api_key("google", model_id, only_scoped=True)
+        if scoped_key:
+            effective_client_args = {"api_key": scoped_key}
+
     return GeminiInteractionsModel(
         model_id=model_id,
-        client_args=client_args,
+        client_args=effective_client_args,
         **config_kwargs,
     )
 
@@ -470,11 +514,45 @@ def build_gemini_fallback_router(
     return ModelRouter(candidates, strategy=GeminiCapacityFallbackStrategy())
 
 
+def build_provider_fallback_router(
+    provider: str,
+    *,
+    models: Sequence[str] | None = None,
+    effort: Effort = "auto",
+    web_search: bool = False,
+    caching: bool = True,
+) -> ModelRouter:
+    """Build a Strands ``ModelRouter`` across the configured failover chain for any of the 11 providers."""
+    clean_provider = provider.strip().rstrip("/")
+    if clean_provider in ("google", "gemini"):
+        return build_gemini_fallback_router(
+            models=models or PROVIDER_FALLBACK_MODELS["google"],
+            effort=effort,
+            web_search=web_search,
+        )
+    chain = models or PROVIDER_FALLBACK_MODELS.get(clean_provider)
+    if not chain:
+        raise ValueError(f"Unknown or unconfigured fallback provider {provider!r}.")
+    candidates: list[RoutingCandidate] = []
+    for candidate_id in chain:
+        spec = candidate_id if candidate_id.startswith(f"{clean_provider}/") else f"{clean_provider}/{candidate_id}"
+        resolved = resolve_model(spec, spec, effort=effort, web_search=web_search, caching=caching)
+        concrete = resolved.default_model if isinstance(resolved, ModelRouter) else resolved
+        candidates.append(
+            RoutingCandidate(
+                model=concrete,
+                name=candidate_id,
+                description=f"{clean_provider} model {candidate_id}",
+            )
+        )
+    return ModelRouter(candidates, strategy=GeminiCapacityFallbackStrategy())
+
+
 def _ollama(model_id: str, effort: str | None, web_search: bool, caching: bool) -> Model:
     from strands.models.ollama import OllamaModel
 
     # OLLAMA_API_KEY mirrors the TS builder, which sends it as a bearer token (for proxied hosts).
-    api_key = os.environ.get("OLLAMA_API_KEY")
+    api_key = _scoped_api_key("ollama", model_id)
     client_args = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else None
     return OllamaModel(
         host=os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"),
@@ -487,7 +565,7 @@ def _litellm(model_id: str, effort: str | None, web_search: bool, caching: bool)
     # ``caching`` is unused: LiteLLM caches server-side via its OpenAI-compatible backend.
     from strands.models.litellm import LiteLLMModel
 
-    api_key = os.environ.get("LITELLM_API_KEY")
+    api_key = _scoped_api_key("litellm", model_id)
     api_base = os.environ.get("LITELLM_BASE_URL")
     client_args = {
         **({"api_key": api_key} if api_key else {}),
@@ -500,7 +578,7 @@ def _mistral(model_id: str, effort: str | None, web_search: bool, caching: bool)
     from strands.models import CacheConfig
     from strands.models.mistral import MistralModel
 
-    api_key = os.environ.get("MISTRAL_API_KEY")
+    api_key = _scoped_api_key("mistral", model_id)
     extra: dict[str, Any] = {}
     if caching:
         extra["cache_config"] = CacheConfig(strategy="auto")
@@ -519,7 +597,7 @@ def _xai(
     # ``caching`` is unused: xAI Responses API caches server-side automatically.
     from strands.models.openai_responses import OpenAIResponsesModel
 
-    api_key = os.environ.get("XAI_API_KEY")
+    api_key = _scoped_api_key("xai", model_id)
     base_url = os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1")
     client_args: dict[str, Any] = {"base_url": base_url}
     if api_key:
@@ -546,7 +624,7 @@ def _groq(model_id: str, effort: str | None, web_search: bool, caching: bool) ->
     # ``caching`` is unused: Groq OpenAI Responses API endpoint caches server-side automatically.
     from strands.models.openai_responses import OpenAIResponsesModel
 
-    api_key = os.environ.get("GROQ_API_KEY")
+    api_key = _scoped_api_key("groq", model_id)
     base_url = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
     client_args: dict[str, Any] = {"base_url": base_url}
     if api_key:
@@ -560,6 +638,18 @@ def _groq(model_id: str, effort: str | None, web_search: bool, caching: bool) ->
     if params:
         return OpenAIResponsesModel(client_args=client_args, model_id=model_id, params=params)
     return OpenAIResponsesModel(client_args=client_args, model_id=model_id)
+
+
+def _writer(model_id: str, effort: str | None, web_search: bool, caching: bool) -> Model:
+    _ = (effort, web_search, caching)
+    from strands.models.writer import WriterModel
+
+    api_key = _scoped_api_key("writer", model_id) or "writer-unconfigured"
+    base_url = os.environ.get("WRITER_BASE_URL")
+    client_args: dict[str, Any] = {"api_key": api_key}
+    if base_url:
+        client_args["base_url"] = base_url
+    return WriterModel(client_args=client_args, model_id=model_id)
 
 
 class Provider(NamedTuple):
@@ -584,6 +674,7 @@ _PROVIDERS = {
     "mistral": Provider(_mistral, None, (), web_search=False, caching=True),
     "ollama": Provider(_ollama, None, (), web_search=False, caching=False),
     "litellm": Provider(_litellm, None, (), web_search=False, caching=True),
+    "writer": Provider(_writer, None, (), web_search=False, caching=False),
 }
 
 
@@ -597,23 +688,27 @@ def resolve_default_model_spec_from_env() -> str:
     if os.environ.get("XAI_API_KEY"):
         return f"xai/{os.environ.get('XAI_MODEL_ID', 'grok-4.7')}"
     if os.environ.get("ANTHROPIC_API_KEY"):
-        return f"anthropic/{os.environ.get('ANTHROPIC_MODEL_ID', 'claude-sonnet-4-6')}"
+        return f"anthropic/{os.environ.get('ANTHROPIC_MODEL_ID', 'claude-sonnet-5-5')}"
     if os.environ.get("OPENAI_API_KEY"):
-        return f"openai/{os.environ.get('OPENAI_MODEL_ID', 'gpt-5.4')}"
+        return f"openai/{os.environ.get('OPENAI_MODEL_ID', 'gpt-6.1-sol')}"
     if os.environ.get("GROQ_API_KEY"):
-        return f"groq/{os.environ.get('GROQ_MODEL_ID', 'llama-3.3-70b-versatile')}"
+        return f"groq/{os.environ.get('GROQ_MODEL_ID', 'qwen/qwen3.8-27b')}"
     if os.environ.get("MISTRAL_API_KEY"):
-        return f"mistral/{os.environ.get('MISTRAL_MODEL_ID', 'mistral-large-latest')}"
+        return f"mistral/{os.environ.get('MISTRAL_MODEL_ID', 'zai-glm-5-3-flash')}"
+    if os.environ.get("WRITER_API_KEY"):
+        return f"writer/{os.environ.get('WRITER_MODEL_ID', 'palmyra-x6')}"
     if os.environ.get("LITELLM_API_KEY"):
-        return f"litellm/{os.environ.get('LITELLM_MODEL_ID', 'gpt-4o')}"
+        return f"litellm/{os.environ.get('LITELLM_MODEL_ID', 'claude-sonnet-5-5')}"
     if os.environ.get("OLLAMA_API_KEY") or os.environ.get("OLLAMA_HOST"):
-        return f"ollama/{os.environ.get('OLLAMA_MODEL_ID', 'llama3.2')}"
+        return f"ollama/{os.environ.get('OLLAMA_MODEL_ID', 'kimi-k3')}"
+    if os.environ.get("BEDROCK_MANTLE_MODEL_ID"):
+        return f"bedrock-mantle/{os.environ.get('BEDROCK_MANTLE_MODEL_ID', 'openai.gpt-6.1-sol')}"
     if (
         os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
         or os.environ.get("AWS_ACCESS_KEY_ID")
         or os.environ.get("AWS_PROFILE")
     ):
-        return f"bedrock/{os.environ.get('BEDROCK_MODEL_ID', 'global.anthropic.claude-sonnet-4-6')}"
+        return f"bedrock/{os.environ.get('BEDROCK_MODEL_ID', 'global.anthropic.claude-sonnet-5-3')}"
     return defaults.DEFAULT_MODEL
 
 
@@ -649,25 +744,67 @@ def _effort(
     raise ValueError(f"Effort {effort!r} is not supported by {subject}. {detail}")
 
 
+_MISTRAL_GLM_ALIASES: dict[str, str] = {
+    "glm-5.3-flash": "zai-glm-5-3-flash",
+    "glm-5-3-flash": "zai-glm-5-3-flash",
+    "glm-5.3": "zai-glm-5-3",
+    "glm-5-3": "zai-glm-5-3",
+    "glm-5.2": "zai-glm-5-2",
+    "glm-5-2": "zai-glm-5-2",
+    "glm-5": "zai-glm-5",
+}
+
+_GROQ_MODEL_ALIASES: dict[str, str] = {
+    "qwen-3.8-27b": "qwen/qwen3.8-27b",
+    "qwen3.8-27b": "qwen/qwen3.8-27b",
+    "gpt-oss-120b": "openai/gpt-oss-120b",
+    "gpt-oss-20b": "openai/gpt-oss-20b",
+    "gpt-oss-safeguard-20b": "openai/gpt-oss-safeguard-20b",
+    "llama-4-maverick": "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "llama-4-scout": "meta-llama/llama-4-scout-17b-16e-instruct",
+}
+
+
 def _split_provider(model: str) -> tuple[str, str]:
-    """Split a ``"provider/name"`` string (or a bare Gemini / Grok / Claude / GPT / Mistral / Groq / Bedrock id) into ``(provider, name)``."""
-    provider_name, sep, name = model.partition("/")
+    """Split a ``"provider/name"`` string (or a bare provider name or bare model id) into ``(provider, name)``."""
+    stripped = model.strip()
+    bare_provider = stripped.rstrip("/")
+    if bare_provider in PROVIDER_DEFAULT_MODELS and ("/" not in stripped or stripped.endswith("/")):
+        stripped = PROVIDER_DEFAULT_MODELS[bare_provider]
+
+    provider_name, sep, name = stripped.partition("/")
     if not sep:
-        if model.startswith("gemini-"):
-            return "google", model
-        if model.startswith("grok-"):
-            return "xai", model
-        if model.startswith("claude-"):
-            return "anthropic", model
-        if model.startswith(("gpt-", "o1-", "o3-", "o4-")) or model in ("o1", "o3", "o4"):
-            return "openai", model
-        if model.startswith(("mistral-", "codestral-", "pixtral-", "ministral-")):
-            return "mistral", model
-        if model.startswith(("llama-3.3-", "llama-3.1-", "deepseek-r1-distill-", "qwen-qwq-")):
-            return "groq", model
-        return "bedrock", model
+        if stripped.startswith("gemini-"):
+            return "google", stripped
+        if stripped.startswith("grok-"):
+            return "xai", stripped
+        if stripped.startswith("claude-"):
+            return "anthropic", stripped
+        if stripped in _GROQ_MODEL_ALIASES:
+            return "groq", _GROQ_MODEL_ALIASES[stripped]
+        if stripped.startswith(("gpt-", "o1-", "o3-", "o4-")) or stripped in ("o1", "o3", "o4"):
+            return "openai", stripped
+        if stripped in _MISTRAL_GLM_ALIASES:
+            return "mistral", _MISTRAL_GLM_ALIASES[stripped]
+        if stripped.startswith(("mistral-", "codestral-", "pixtral-", "ministral-", "zai-glm-", "glm-")):
+            return "mistral", stripped
+        if stripped.startswith(("llama-3.3-", "llama-3.1-", "deepseek-r1-distill-", "qwen-qwq-", "qwen")):
+            return "groq", stripped
+        if stripped.startswith("kimi-"):
+            return "ollama", stripped
+        if stripped.startswith("palmyra-"):
+            return "writer", stripped
+        if stripped.startswith("openai.gpt-"):
+            return "bedrock-mantle", stripped
+        return "bedrock", stripped
+    if provider_name in ("qwen", "meta-llama"):
+        return "groq", stripped
     if provider_name == "gemini":
         return "google", name
+    if provider_name == "mistral" and name in _MISTRAL_GLM_ALIASES:
+        return "mistral", _MISTRAL_GLM_ALIASES[name]
+    if provider_name == "groq" and name in _GROQ_MODEL_ALIASES:
+        return "groq", _GROQ_MODEL_ALIASES[name]
     return provider_name, name
 
 
@@ -740,6 +877,10 @@ def resolve_model(
     gemini_tools: Sequence[str | Mapping[str, Any] | pydantic.BaseModel] | None = None,
     xai_tools: Sequence[str | Mapping[str, Any]] | None = None,
     xai_native_tools: bool = True,
+    api_key_id: str | None = None,
+    project: str | None = None,
+    agent_name: str | None = None,
+    namespace: str = "default",
 ) -> Model | ModelRouter:
     """Resolve the ``model`` argument into a model or router instance.
 
@@ -756,6 +897,15 @@ def resolve_model(
         if caching:
             logger.warning("prompt caching not applied to %s; configure it on the instance", instance)
         return model
+
+    if model is None and agent_name:
+        assigned = resolve_agent_model_and_key(agent_name, namespace=namespace)
+        if assigned is not None:
+            model = assigned["model_id"]
+            if api_key_id is None:
+                api_key_id = assigned["key_id"]
+            if project is None and assigned["project"]:
+                project = assigned["project"]
 
     if model is None:
         if default == defaults.DEFAULT_MODEL:
@@ -794,44 +944,50 @@ def resolve_model(
 
     native_search = web_search and _has_web_search(provider_name, name)
 
-    if provider_name == "google":
-        levels = _google_levels(name)
-        level = _effort(effort, provider.recommended_thinking, levels, f"Gemini model {name}")
-        if use_default_router or (name == "gemini-4-argon" and default == defaults.DEFAULT_MODEL):
-            return build_gemini_fallback_router(
-                effort=effort,
-                web_search=native_search,
+    token = _ACTIVE_KEY_CONTEXT.set((api_key_id, project, agent_name, namespace))
+    try:
+        if provider_name == "google":
+            levels = _google_levels(name)
+            level = _effort(effort, provider.recommended_thinking, levels, f"Gemini model {name}")
+            if use_default_router or (name == "gemini-4-argon" and default == defaults.DEFAULT_MODEL):
+                scoped_google_key = _scoped_api_key("google", name, only_scoped=True)
+                return build_gemini_fallback_router(
+                    effort=effort,
+                    web_search=native_search,
+                    gemini_tools=gemini_tools,
+                    api_key=scoped_google_key,
+                )
+            return _gemini(
+                name,
+                level,
+                native_search,
+                caching and provider.caching,
                 gemini_tools=gemini_tools,
             )
-        return _gemini(
-            name,
-            level,
-            native_search,
-            caching and provider.caching,
-            gemini_tools=gemini_tools,
-        )
 
-    if provider_name == "xai":
-        level = _effort(effort, provider.recommended_thinking, provider.thinking_levels, f"xAI model {name}")
-        return _xai(
-            name,
-            level,
-            native_search,
-            caching and provider.caching,
-            xai_tools=xai_tools,
-            include_default_tools=xai_native_tools,
-        )
+        if provider_name == "xai":
+            level = _effort(effort, provider.recommended_thinking, provider.thinking_levels, f"xAI model {name}")
+            return _xai(
+                name,
+                level,
+                native_search,
+                caching and provider.caching,
+                xai_tools=xai_tools,
+                include_default_tools=xai_native_tools,
+            )
 
-    levels = provider.thinking_levels
-    recommended = provider.recommended_thinking
-    subject = "this provider"
-    if provider_name == "anthropic" and _claude_thinking_mode(name) is None:
-        levels, recommended, subject = (), None, f"model {name}"
-    if provider_name == "bedrock":
-        level = _bedrock_effort(name, effort)
-    else:
-        level = _effort(effort, recommended, levels, subject)
-    return provider.build(name, level, native_search, caching and provider.caching and not unsupported_caching)
+        levels = provider.thinking_levels
+        recommended = provider.recommended_thinking
+        subject = "this provider"
+        if provider_name == "anthropic" and _claude_thinking_mode(name) is None:
+            levels, recommended, subject = (), None, f"model {name}"
+        if provider_name == "bedrock":
+            level = _bedrock_effort(name, effort)
+        else:
+            level = _effort(effort, recommended, levels, subject)
+        return provider.build(name, level, native_search, caching and provider.caching and not unsupported_caching)
+    finally:
+        _ACTIVE_KEY_CONTEXT.reset(token)
 
 
 def _bedrock_web_fetch_model(name: str) -> str | None:

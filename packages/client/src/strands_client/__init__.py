@@ -35,6 +35,7 @@ from strands_client.skills import (
     SkillSummary,
     download_skill,
     get_skill_manifest,
+    inject_agent_to_path,
     list_skills,
     sync_skills,
 )
@@ -97,6 +98,7 @@ __all__ = [
     "group",
     "group_from_mcp_config",
     "group_with_rea",
+    "inject_agent_to_path",
     "list_model_visible_tools",
     "list_rea_tools",
     "list_skills",

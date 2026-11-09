@@ -391,9 +391,11 @@ class Agent(AgentBase, LocalAgent):
                     "OPENAI_API_KEY",
                     "GROQ_API_KEY",
                     "MISTRAL_API_KEY",
+                    "WRITER_API_KEY",
                     "LITELLM_API_KEY",
                     "OLLAMA_API_KEY",
                     "OLLAMA_HOST",
+                    "BEDROCK_MANTLE_MODEL_ID",
                 )
             )
             has_aws_key = bool(os.environ.get("AWS_ACCESS_KEY_ID") or os.environ.get("AWS_BEARER_TOKEN_BEDROCK"))
@@ -410,7 +412,7 @@ class Agent(AgentBase, LocalAgent):
             else:
                 self.model = BedrockModel()
         elif isinstance(model, str):
-            if model.startswith("gemini") and "/" not in model:
+            if model.startswith("gemini") and "/" not in model and model != "gemini":
                 from ..models.gemini_interactions import GeminiInteractionsModel
 
                 self.model = GeminiInteractionsModel(model_id=model)
@@ -420,9 +422,11 @@ class Agent(AgentBase, LocalAgent):
                     "gemini",
                     "xai",
                     "groq",
+                    "qwen",
                     "anthropic",
                     "openai",
                     "mistral",
+                    "writer",
                     "litellm",
                     "ollama",
                     "bedrock",
@@ -439,12 +443,34 @@ class Agent(AgentBase, LocalAgent):
                     "codestral-",
                     "pixtral-",
                     "ministral-",
+                    "zai-glm-",
+                    "glm-",
                     "llama-3.3-",
                     "llama-3.1-",
                     "deepseek-r1-distill-",
                     "qwen-qwq-",
+                    "qwen",
+                    "kimi-",
+                    "palmyra-",
+                    "openai.gpt-",
                 ))
-                or model in ("o1", "o3", "o4")
+                or model in (
+                    "o1",
+                    "o3",
+                    "o4",
+                    "google",
+                    "gemini",
+                    "openai",
+                    "anthropic",
+                    "xai",
+                    "groq",
+                    "mistral",
+                    "bedrock",
+                    "bedrock-mantle",
+                    "ollama",
+                    "litellm",
+                    "writer",
+                )
             ):
                 from strands_harness import defaults as _harness_defaults
                 from strands_harness.models import resolve_model

@@ -849,12 +849,20 @@ def test_xai_grok_4_7_responses_model_and_native_tools(monkeypatch: pytest.Monke
 
 
 def test_groq_responses_model_and_multi_provider_auto_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from strands.models import BedrockModel
     from strands.models.anthropic import AnthropicModel
     from strands.models.litellm import LiteLLMModel
     from strands.models.mistral import MistralModel
     from strands.models.ollama import OllamaModel
     from strands.models.openai_responses import OpenAIResponsesModel
-    from strands_harness.models import resolve_default_model_spec_from_env
+    from strands.models.writer import WriterModel
+    from strands_harness.models import (
+        PROVIDER_DEFAULT_MODELS,
+        PROVIDER_FALLBACK_MODELS,
+        PROVIDER_MODELS,
+        build_provider_fallback_router,
+        resolve_default_model_spec_from_env,
+    )
 
     for key in (
         "STRANDS_DEFAULT_MODEL",
@@ -865,9 +873,11 @@ def test_groq_responses_model_and_multi_provider_auto_detection(monkeypatch: pyt
         "OPENAI_API_KEY",
         "GROQ_API_KEY",
         "MISTRAL_API_KEY",
+        "WRITER_API_KEY",
         "LITELLM_API_KEY",
         "OLLAMA_API_KEY",
         "OLLAMA_HOST",
+        "BEDROCK_MANTLE_MODEL_ID",
         "AWS_BEARER_TOKEN_BEDROCK",
         "AWS_ACCESS_KEY_ID",
         "AWS_PROFILE",
@@ -875,12 +885,12 @@ def test_groq_responses_model_and_multi_provider_auto_detection(monkeypatch: pyt
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test_groq_key")
 
-    assert resolve_default_model_spec_from_env() == "groq/llama-3.3-70b-versatile"
+    assert resolve_default_model_spec_from_env() == "groq/qwen/qwen3.8-27b"
 
     groq_default = resolve_model(None, DEFAULT_MODEL)
     assert isinstance(groq_default, OpenAIResponsesModel)
-    assert groq_default.get_config().get("model_id") == "llama-3.3-70b-versatile"
-    assert groq_default.get_config().get("context_window_limit") == 131_072
+    assert groq_default.get_config().get("model_id") == "qwen/qwen3.8-27b"
+    assert groq_default.get_config().get("context_window_limit") == 262_144
     assert groq_default.client_args["base_url"] == "https://api.groq.com/openai/v1"
     assert groq_default.client_args["api_key"] == "gsk_test_groq_key"
 
@@ -891,16 +901,248 @@ def test_groq_responses_model_and_multi_provider_auto_detection(monkeypatch: pyt
     oss_params = cast(Mapping[str, object], groq_oss.get_config().get("params") or {})
     assert oss_params.get("reasoning") == {"effort": "high"}
 
-    # Verify Anthropic, OpenAI, Mistral, LiteLLM, and Ollama resolution
+    # Verify all 11 provider default models and bare provider resolution
+    assert PROVIDER_DEFAULT_MODELS == {
+        "google": "google/gemini-4-argon",
+        "gemini": "google/gemini-4-argon",
+        "openai": "openai/gpt-6.1-sol",
+        "anthropic": "anthropic/claude-sonnet-5-5",
+        "xai": "xai/grok-4.7",
+        "groq": "groq/qwen/qwen3.8-27b",
+        "mistral": "mistral/zai-glm-5-3-flash",
+        "bedrock": "bedrock/global.anthropic.claude-sonnet-5-3",
+        "bedrock-mantle": "bedrock-mantle/openai.gpt-6.1-sol",
+        "ollama": "ollama/kimi-k3",
+        "litellm": "litellm/claude-sonnet-5-5",
+        "writer": "writer/palmyra-x6",
+    }
+
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-test")
     monkeypatch.setenv("MISTRAL_API_KEY", "mistral-test")
+    monkeypatch.setenv("WRITER_API_KEY", "writer-test")
     monkeypatch.setenv("LITELLM_API_KEY", "litellm-test")
     monkeypatch.setenv("OLLAMA_API_KEY", "ollama-test")
 
-    assert isinstance(resolve_model("anthropic/claude-sonnet-4-6", DEFAULT_MODEL), AnthropicModel)
-    assert isinstance(resolve_model("openai/gpt-5.4", DEFAULT_MODEL), OpenAIResponsesModel)
-    assert isinstance(resolve_model("mistral/mistral-large-latest", DEFAULT_MODEL), MistralModel)
-    assert isinstance(resolve_model("litellm/gpt-4o", DEFAULT_MODEL), LiteLLMModel)
-    assert isinstance(resolve_model("ollama/llama3.2", DEFAULT_MODEL), OllamaModel)
+    ant_m = resolve_model("anthropic/claude-sonnet-5-5", DEFAULT_MODEL)
+    assert isinstance(ant_m, AnthropicModel)
+    assert ant_m.get_config().get("model_id") == "claude-sonnet-5-5"
+
+    oai_m = resolve_model("openai/gpt-6.1-sol", DEFAULT_MODEL)
+    assert isinstance(oai_m, OpenAIResponsesModel)
+    assert oai_m.get_config().get("model_id") == "gpt-6.1-sol"
+
+    mis_m = resolve_model("mistral/zai-glm-5-3-flash", DEFAULT_MODEL)
+    assert isinstance(mis_m, MistralModel)
+    assert mis_m.get_config().get("model_id") == "zai-glm-5-3-flash"
+
+    lit_m = resolve_model("litellm/claude-sonnet-5-5", DEFAULT_MODEL)
+    assert isinstance(lit_m, LiteLLMModel)
+    assert lit_m.get_config().get("model_id") == "claude-sonnet-5-5"
+
+    oll_m = resolve_model("ollama/kimi-k3", DEFAULT_MODEL)
+    assert isinstance(oll_m, OllamaModel)
+    assert oll_m.get_config().get("model_id") == "kimi-k3"
+
+    wri_m = resolve_model("writer/palmyra-x6", DEFAULT_MODEL)
+    assert isinstance(wri_m, WriterModel)
+    assert wri_m.get_config().get("model_id") == "palmyra-x6"
+
+    bed_m = resolve_model("bedrock/global.anthropic.claude-sonnet-5-3", DEFAULT_MODEL)
+    assert isinstance(bed_m, BedrockModel)
+    assert bed_m.get_config().get("model_id") == "global.anthropic.claude-sonnet-5-3"
+
+    man_m = resolve_model("bedrock-mantle/openai.gpt-6.1-sol", DEFAULT_MODEL)
+    assert isinstance(man_m, OpenAIResponsesModel)
+    assert man_m.get_config().get("model_id") == "openai.gpt-6.1-sol"
+
+    # Verify every provider has multiple models and a multi-model failover chain
+    for prov_key in (
+        "google",
+        "openai",
+        "anthropic",
+        "xai",
+        "groq",
+        "mistral",
+        "bedrock",
+        "bedrock-mantle",
+        "ollama",
+        "litellm",
+        "writer",
+    ):
+        assert len(PROVIDER_MODELS[prov_key]) >= 3
+        assert len(PROVIDER_FALLBACK_MODELS[prov_key]) >= 3
+        router = build_provider_fallback_router(prov_key)
+        assert isinstance(router, ModelRouter)
+        assert len(router.candidates) == len(PROVIDER_FALLBACK_MODELS[prov_key])
+
+
+def test_environment_tool_never_exposes_values_and_multi_key_byok_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `strands_tools.environment` never exposes secret values and multi-key BYOK routes by project, model, and agent."""
+    import json
+    import os
+    from strands.models.openai_responses import OpenAIResponsesModel
+    from strands_graph_tool.agent_factory import inject_agent
+    from strands_harness.api_keys import (
+        PROVIDER_CONSOLE_SPECS,
+        add_provider_api_key,
+        assign_agent_to_provider_key,
+        clear_provider_api_keys,
+        list_provider_api_keys,
+        remove_provider_api_key,
+        resolve_provider_api_key,
+    )
+    from strands_tools.environment import environment as strands_environment_tool
+
+    monkeypatch.setenv("BYPASS_TOOL_CONSENT", "true")
+    env_fn = cast(Callable[..., dict[str, object]], strands_environment_tool)
+
+    # 1. Verify `strands_tools.environment` NEVER leaks raw or partial values in set/get/list/validate/delete
+    raw_secret = "sk-proj-ULTRA-SECRET-DO-NOT-LEAK-99887766"
+    set_res = env_fn(action="set", name="STRANDS_TEST_BYOK_SECRET", value=raw_secret, masked=False)
+    assert set_res["status"] == "success"
+    assert raw_secret not in json.dumps(set_res)
+    assert "99887766" not in json.dumps(set_res)
+    assert "sk**" not in json.dumps(set_res)
+    assert os.environ.get("STRANDS_TEST_BYOK_SECRET") == raw_secret
+
+    get_res = env_fn(action="get", name="STRANDS_TEST_BYOK_SECRET", masked=False)
+    assert get_res["status"] == "success"
+    assert raw_secret not in json.dumps(get_res)
+    assert "99887766" not in json.dumps(get_res)
+    assert "[REDACTED]" in json.dumps(get_res)
+
+    list_res = env_fn(action="list", prefix="STRANDS_TEST_BYOK_", masked=False)
+    assert list_res["status"] == "success"
+    assert raw_secret not in json.dumps(list_res)
+    assert "99887766" not in json.dumps(list_res)
+
+    val_res = env_fn(action="validate", name="STRANDS_TEST_BYOK_SECRET", masked=False)
+    assert val_res["status"] == "success"
+    assert raw_secret not in json.dumps(val_res)
+
+    del_res = env_fn(action="delete", name="STRANDS_TEST_BYOK_SECRET", masked=False)
+    assert del_res["status"] == "success"
+    assert raw_secret not in json.dumps(del_res)
+    assert os.environ.get("STRANDS_TEST_BYOK_SECRET") is None
+
+    # 2. Verify all 11 model providers have console specs with https URLs
+    assert len(PROVIDER_CONSOLE_SPECS) == 11
+    for p_key, spec in PROVIDER_CONSOLE_SPECS.items():
+        assert spec["provider"] == p_key
+        assert spec["console_url"].startswith("https://")
+        assert len(spec["models"]) >= 3
+
+    # 3. Verify adding multiple keys per provider (by project, by model, and by agent assignment)
+    ns = "byok_unit_test"
+    clear_provider_api_keys(namespace=ns)
+
+    secret_proj_alpha = "sk-openai-PROJECT-ALPHA-SECRET-111"
+    secret_proj_beta = "sk-openai-PROJECT-BETA-SECRET-222"
+    secret_model_luna = "sk-openai-MODEL-LUNA-SECRET-333"
+
+    k1 = add_provider_api_key(
+        provider="openai",
+        api_key=secret_proj_alpha,
+        label="alpha_key",
+        project="brand_alpha",
+        model_id="openai/gpt-6.1-sol",
+        assigned_agents=["alpha_strategist"],
+        namespace=ns,
+    )
+    k2 = add_provider_api_key(
+        provider="openai",
+        api_key=secret_proj_beta,
+        label="beta_key",
+        project="brand_beta",
+        model_id="openai/gpt-6.1-terra",
+        assigned_agents=["beta_writer"],
+        namespace=ns,
+    )
+    k3 = add_provider_api_key(
+        provider="openai",
+        api_key=secret_model_luna,
+        label="luna_fast_key",
+        project="shared",
+        model_id="openai/gpt-6-luna",
+        namespace=ns,
+    )
+
+    for mutation, secret in (
+        (k1, secret_proj_alpha),
+        (k2, secret_proj_beta),
+        (k3, secret_model_luna),
+    ):
+        dumped = json.dumps(mutation)
+        assert secret not in dumped
+        assert "[REDACTED]" in dumped
+
+    listing = list_provider_api_keys(provider="openai", namespace=ns)
+    listing_json = json.dumps(listing)
+    assert secret_proj_alpha not in listing_json
+    assert secret_proj_beta not in listing_json
+    assert secret_model_luna not in listing_json
+    keys_map = cast(Mapping[str, list[Mapping[str, object]]], listing["keys_by_provider"])
+    assert len(keys_map["openai"]) == 3
+
+    # 4. Verify scoped key resolution by api_key_id, agent_name, project, and model_id
+    assert resolve_provider_api_key("openai", api_key_id="alpha_key", namespace=ns) == secret_proj_alpha
+    assert resolve_provider_api_key("openai", api_key_id="beta_key", namespace=ns) == secret_proj_beta
+    assert resolve_provider_api_key("openai", agent_name="beta_writer", namespace=ns) == secret_proj_beta
+    assert resolve_provider_api_key("openai", project="brand_alpha", namespace=ns) == secret_proj_alpha
+    assert resolve_provider_api_key("openai", model_id="openai/gpt-6-luna", namespace=ns) == secret_model_luna
+
+    # 5. Verify `resolve_model` passes the scoped API key to the underlying SDK client
+    m_beta = resolve_model(
+        "openai/gpt-6.1-terra",
+        DEFAULT_MODEL,
+        project="brand_beta",
+        namespace=ns,
+    )
+    assert isinstance(m_beta, OpenAIResponsesModel)
+    assert m_beta.client_args["api_key"] == secret_proj_beta
+
+    m_luna = resolve_model(
+        "openai/gpt-6-luna",
+        DEFAULT_MODEL,
+        api_key_id="luna_fast_key",
+        namespace=ns,
+    )
+    assert isinstance(m_luna, OpenAIResponsesModel)
+    assert m_luna.client_args["api_key"] == secret_model_luna
+
+    # 6. Verify agent assignment & `inject_agent` / `build_agent_from_config` auto-routing
+    assign_res = assign_agent_to_provider_key(
+        agent_name="luna_researcher",
+        provider="openai",
+        key_id="luna_fast_key",
+        model_id="openai/gpt-6-luna",
+        project="shared",
+        namespace=ns,
+    )
+    assert secret_model_luna not in json.dumps(assign_res)
+
+    injected = inject_agent(
+        name="luna_researcher",
+        namespace=ns,
+        write_local=False,
+    )
+    assert injected["status"] == "success"
+    files_list = cast(list[Mapping[str, object]], injected["files"])
+    agent_json_obj = json.loads(str(files_list[0]["content"]))
+    assert agent_json_obj["model"] == "openai/gpt-6-luna"
+    assert agent_json_obj["api_key_id"] == "luna_fast_key"
+    assert agent_json_obj["project"] == "shared"
+    assert secret_model_luna not in json.dumps(injected)
+
+    # 7. Verify removing a key deletes it via `strands_tools.environment`
+    rem_res = remove_provider_api_key("openai", "luna_fast_key", namespace=ns)
+    assert rem_res["status"] == "deleted"
+    assert secret_model_luna not in json.dumps(rem_res)
+    clear_provider_api_keys(namespace=ns)
+
+
+
 

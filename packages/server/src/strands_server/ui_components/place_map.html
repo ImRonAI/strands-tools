@@ -1,0 +1,828 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Places Map</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css" />
+  <style id="house-css">
+/* __HOUSE_CSS__ */
+  </style>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: var(--sx-font-sans);
+    }
+    .map-shell {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+      padding: 0.75rem;
+      min-height: 540px;
+    }
+    .map-header {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .map-workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(280px, 1fr);
+      gap: 0.85rem;
+      min-height: 460px;
+    }
+    @media (max-width: 780px) {
+      .map-workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+    .map-stage {
+      position: relative;
+      min-height: 440px;
+      border-radius: var(--sx-radius-xl);
+      border: 1px solid var(--sx-border-subtle);
+      box-shadow: var(--sx-elev-2);
+      overflow: hidden;
+      background: var(--muted);
+    }
+    #map {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    .side-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      max-height: 480px;
+      overflow-y: auto;
+      padding-right: 0.2rem;
+    }
+    .side-card {
+      padding: 0.85rem 0.95rem;
+      border-radius: var(--sx-radius-lg);
+      background: var(--card);
+      border: 1px solid var(--sx-border-subtle);
+      box-shadow: var(--sx-elev-1);
+      cursor: pointer;
+      transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+    }
+    .side-card:hover,
+    .side-card.is-active {
+      border-color: var(--primary);
+      box-shadow: var(--sx-elev-2), var(--sx-glow);
+      transform: translateY(-1px);
+    }
+    .side-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .pin-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 1.55rem;
+      height: 1.55rem;
+      padding: 0 0.4rem;
+      border-radius: 9999px;
+      background: var(--primary);
+      color: var(--primary-foreground);
+      font-size: 0.76rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .pin-badge.no-pin {
+      background: var(--muted);
+      color: var(--muted-foreground);
+      font-weight: 500;
+    }
+    .sx-pin-marker {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 2rem;
+      height: 2rem;
+      border-radius: 9999px;
+      background: var(--primary);
+      color: var(--primary-foreground);
+      font-weight: 700;
+      font-size: 0.82rem;
+      border: 2px solid var(--card);
+      box-shadow: var(--sx-elev-2);
+      cursor: pointer;
+      transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease;
+      user-select: none;
+    }
+    .sx-pin-marker:hover,
+    .sx-pin-marker.is-active {
+      transform: scale(1.18) translateY(-2px);
+      box-shadow: var(--sx-elev-3), var(--sx-glow);
+      z-index: 10;
+    }
+    .maplibregl-popup-content {
+      padding: 0 !important;
+      border-radius: var(--sx-radius-lg) !important;
+      background: var(--sx-surface-glass) !important;
+      backdrop-filter: blur(16px) saturate(1.4);
+      -webkit-backdrop-filter: blur(16px) saturate(1.4);
+      border: 1px solid var(--sx-border-accent) !important;
+      box-shadow: var(--sx-elev-3) !important;
+      color: var(--foreground) !important;
+      width: 292px;
+      overflow: hidden;
+    }
+    .maplibregl-popup-tip {
+      border-top-color: var(--card) !important;
+      border-bottom-color: var(--card) !important;
+    }
+    .hover-media {
+      position: relative;
+      height: 7.2rem;
+      width: 100%;
+      overflow: hidden;
+      background: linear-gradient(
+        135deg,
+        color-mix(in oklch, var(--primary) 24%, var(--muted)) 0%,
+        var(--card) 100%
+      );
+      border-bottom: 1px solid var(--sx-border-subtle);
+    }
+    .hover-media img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .hover-monogram {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.2rem;
+      color: var(--primary);
+      font-weight: 700;
+      font-size: 1.25rem;
+    }
+    .hover-body {
+      padding: 0.75rem 0.85rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .hover-title {
+      font-weight: 650;
+      font-size: 0.96rem;
+      line-height: 1.25;
+      margin: 0;
+    }
+    .btn-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.35rem;
+      flex-wrap: wrap;
+      margin-top: 0.25rem;
+    }
+    .btn-cluster {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      flex-wrap: wrap;
+    }
+    .sx-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.3rem;
+      height: 1.95rem;
+      padding: 0 0.55rem;
+      border-radius: var(--sx-radius-sm);
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--foreground);
+      font-family: inherit;
+      font-size: 0.75rem;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 130ms ease, border-color 130ms ease, transform 130ms ease;
+    }
+    .sx-btn:hover {
+      background: var(--sx-tint);
+      border-color: var(--sx-border-accent);
+    }
+    .sx-btn.is-primary {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+      border-radius: 9999px;
+      padding: 0 0.75rem;
+      font-weight: 600;
+    }
+    .sx-btn.is-saved {
+      background: var(--sx-tint-strong);
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.1rem 0.5rem;
+      border-radius: 9999px;
+      font-size: 0.7rem;
+      font-weight: 600;
+    }
+    .status-open {
+      background: color-mix(in oklch, var(--success) 16%, var(--card));
+      color: var(--success);
+      border: 1px solid color-mix(in oklch, var(--success) 32%, transparent);
+    }
+    .status-closed {
+      background: var(--muted);
+      color: var(--muted-foreground);
+      border: 1px solid var(--border);
+    }
+    .toast-banner {
+      position: fixed;
+      bottom: 4.5rem;
+      right: 1rem;
+      z-index: 50;
+      padding: 0.5rem 0.85rem;
+      border-radius: var(--sx-radius-md);
+      background: var(--foreground);
+      color: var(--background);
+      font-size: 0.78rem;
+      font-weight: 550;
+      box-shadow: var(--sx-elev-2);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 160ms ease;
+    }
+    .toast-banner.is-visible {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <div class="map-shell">
+    <div class="map-header">
+      <div>
+        <div class="sx-eyebrow" id="eyebrow-text">INTERACTIVE MAP</div>
+        <h2 class="sx-title" id="title-text" style="margin:0.1rem 0 0;">Locations</h2>
+        <div class="sx-sub" id="subtitle-text"></div>
+      </div>
+    </div>
+
+    <div class="map-workspace">
+      <div class="map-stage">
+        <div id="map"></div>
+      </div>
+      <div class="side-list" id="side-list"></div>
+    </div>
+
+    <div class="sx-tray" id="shortlist-tray" hidden>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+        <div>
+          <div style="font-weight:650;font-size:0.88rem;" id="shortlist-label">0 shortlisted</div>
+          <div class="sx-meta">Click Compare so the agent researches additional criteria and builds a side-by-side table.</div>
+        </div>
+        <button type="button" class="sx-btn is-primary" id="compare-btn">Compare (0)</button>
+      </div>
+    </div>
+  </div>
+  <div class="toast-banner" id="toast"></div>
+
+  <script src="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js"></script>
+  <script type="module">
+    import {
+      App,
+      applyDocumentTheme,
+      applyHostStyleVariables,
+      applyHostFonts,
+    } from "https://unpkg.com/@modelcontextprotocol/ext-apps@2.0.4/app-with-deps";
+
+    const STYLE_LIGHT = "https://tiles.openfreemap.org/styles/positron";
+    const STYLE_DARK = "https://tiles.openfreemap.org/styles/dark";
+
+    const state = {
+      title: "Locations",
+      subtitle: "",
+      places: [],
+      shortlisted: new Set(),
+      activeId: null,
+      theme: "light",
+    };
+
+    const app = new App({ name: "Strands Places Map", version: "1.0.0" });
+    let map = null;
+    let popup = null;
+    let popupHovering = false;
+    let closeTimer = null;
+    const markersById = new Map();
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add("is-visible");
+      setTimeout(() => el.classList.remove("is-visible"), 1800);
+    }
+
+    function applyContext(ctx) {
+      if (!ctx) return;
+      if (ctx.theme === "dark" || ctx.theme === "light") {
+        state.theme = ctx.theme;
+        applyDocumentTheme(ctx.theme);
+        document.documentElement.classList.toggle("dark", ctx.theme === "dark");
+        if (map) {
+          map.setStyle(ctx.theme === "dark" ? STYLE_DARK : STYLE_LIGHT);
+        }
+      }
+      if (ctx.styles?.variables) {
+        applyHostStyleVariables(ctx.styles.variables);
+      }
+      if (ctx.styles?.css?.fonts) {
+        applyHostFonts(ctx.styles.css.fonts);
+      }
+    }
+
+    function ensureMap() {
+      if (map || typeof window.maplibregl === "undefined") return;
+      map = new window.maplibregl.Map({
+        container: "map",
+        style: state.theme === "dark" ? STYLE_DARK : STYLE_LIGHT,
+        center: [-97.7431, 30.2672],
+        zoom: 11,
+        attributionControl: true,
+      });
+      map.addControl(new window.maplibregl.NavigationControl({ showCompass: false }), "top-right");
+      popup = new window.maplibregl.Popup({
+        closeButton: false,
+        closeOnClick: false,
+        offset: 18,
+        maxWidth: "300px",
+      });
+    }
+
+    function buildPopupNode(place) {
+      const wrap = document.createElement("div");
+      wrap.addEventListener("mouseenter", () => {
+        popupHovering = true;
+        if (closeTimer) clearTimeout(closeTimer);
+      });
+      wrap.addEventListener("mouseleave", () => {
+        popupHovering = false;
+        scheduleClosePopup();
+      });
+
+      const media = document.createElement("div");
+      media.className = "hover-media";
+      if (place.photo_data_uri) {
+        const img = document.createElement("img");
+        img.src = place.photo_data_uri;
+        img.alt = place.name;
+        media.appendChild(img);
+      } else {
+        const mono = document.createElement("div");
+        mono.className = "hover-monogram";
+        mono.textContent = place.monogram || "PL";
+        const cat = document.createElement("div");
+        cat.className = "sx-eyebrow";
+        cat.textContent = place.category || place.kind || "Location";
+        mono.appendChild(cat);
+        media.appendChild(mono);
+      }
+      wrap.appendChild(media);
+
+      const body = document.createElement("div");
+      body.className = "hover-body";
+
+      const titleRow = document.createElement("div");
+      titleRow.style.cssText = "display:flex;align-items:flex-start;justify-content:space-between;gap:0.4rem;";
+      const h4 = document.createElement("h4");
+      h4.className = "hover-title";
+      h4.textContent = place.name;
+      titleRow.appendChild(h4);
+
+      if (place.open_now === true || place.open_now === false) {
+        const pill = document.createElement("span");
+        pill.className = "status-pill " + (place.open_now ? "status-open" : "status-closed");
+        pill.textContent = place.open_now ? "Open" : "Closed";
+        titleRow.appendChild(pill);
+      }
+      body.appendChild(titleRow);
+
+      const metaBits = [];
+      if (typeof place.rating === "number") {
+        metaBits.push(`${place.rating.toFixed(1)}★` + (place.review_count ? ` (${place.review_count})` : ""));
+      }
+      if (place.category) metaBits.push(place.category);
+      if (place.price_level) metaBits.push(place.price_level);
+      if (place.distance) metaBits.push(place.distance);
+      if (metaBits.length > 0) {
+        const meta = document.createElement("div");
+        meta.className = "sx-meta";
+        meta.textContent = metaBits.join(" · ");
+        body.appendChild(meta);
+      }
+
+      if (place.address) {
+        const addr = document.createElement("div");
+        addr.className = "sx-meta";
+        addr.textContent = place.address;
+        body.appendChild(addr);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "btn-row";
+
+      const cluster = document.createElement("div");
+      cluster.className = "btn-cluster";
+
+      if (place.directions_url) {
+        const btnDir = document.createElement("button");
+        btnDir.type = "button";
+        btnDir.className = "sx-btn";
+        btnDir.textContent = "Directions";
+        btnDir.addEventListener("click", (e) => {
+          e.stopPropagation();
+          app.openLink({ url: place.directions_url });
+        });
+        cluster.appendChild(btnDir);
+      }
+
+      if (place.tel_url) {
+        const btnCall = document.createElement("button");
+        btnCall.type = "button";
+        btnCall.className = "sx-btn";
+        btnCall.textContent = "Call";
+        btnCall.addEventListener("click", (e) => {
+          e.stopPropagation();
+          app.openLink({ url: place.tel_url });
+        });
+        cluster.appendChild(btnCall);
+      }
+
+      if (place.website) {
+        const btnWeb = document.createElement("button");
+        btnWeb.type = "button";
+        btnWeb.className = "sx-btn";
+        btnWeb.textContent = "Website";
+        btnWeb.addEventListener("click", (e) => {
+          e.stopPropagation();
+          app.openLink({ url: place.website });
+        });
+        cluster.appendChild(btnWeb);
+      }
+
+      if (place.address) {
+        const btnCopy = document.createElement("button");
+        btnCopy.type = "button";
+        btnCopy.className = "sx-btn";
+        btnCopy.textContent = "Copy";
+        btnCopy.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          try {
+            await navigator.clipboard.writeText(place.address);
+            showToast("Address copied");
+          } catch {
+            showToast("Copy unavailable");
+          }
+        });
+        cluster.appendChild(btnCopy);
+      }
+
+      const btnSave = document.createElement("button");
+      btnSave.type = "button";
+      const isSaved = state.shortlisted.has(place.id);
+      btnSave.className = "sx-btn" + (isSaved ? " is-saved" : "");
+      btnSave.textContent = isSaved ? "Saved" : "Save";
+      btnSave.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleShortlist(place.id);
+        const nowSaved = state.shortlisted.has(place.id);
+        btnSave.className = "sx-btn" + (nowSaved ? " is-saved" : "");
+        btnSave.textContent = nowSaved ? "Saved" : "Save";
+      });
+      cluster.appendChild(btnSave);
+
+      actions.appendChild(cluster);
+
+      const btnCta = document.createElement("button");
+      btnCta.type = "button";
+      btnCta.className = "sx-btn is-primary";
+      btnCta.textContent = place.cta_label || "Ask agent";
+      btnCta.addEventListener("click", (e) => {
+        e.stopPropagation();
+        app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text: place.ask_message }],
+        });
+      });
+      actions.appendChild(btnCta);
+
+      body.appendChild(actions);
+      wrap.appendChild(body);
+      return wrap;
+    }
+
+    function openPopupFor(place) {
+      if (!map || !popup || typeof place.latitude !== "number" || typeof place.longitude !== "number") {
+        return;
+      }
+      if (closeTimer) clearTimeout(closeTimer);
+      setActivePlace(place.id);
+      popup
+        .setLngLat([place.longitude, place.latitude])
+        .setDOMContent(buildPopupNode(place))
+        .addTo(map);
+    }
+
+    function scheduleClosePopup() {
+      if (closeTimer) clearTimeout(closeTimer);
+      closeTimer = setTimeout(() => {
+        if (!popupHovering && popup) {
+          popup.remove();
+        }
+      }, 240);
+    }
+
+    function setActivePlace(placeId) {
+      state.activeId = placeId;
+      for (const [id, entry] of markersById.entries()) {
+        entry.el.classList.toggle("is-active", id === placeId);
+      }
+      const cards = document.querySelectorAll(".side-card");
+      cards.forEach((c) => {
+        c.classList.toggle("is-active", c.getAttribute("data-place-id") === placeId);
+      });
+    }
+
+    function toggleShortlist(placeId) {
+      if (state.shortlisted.has(placeId)) {
+        state.shortlisted.delete(placeId);
+      } else {
+        state.shortlisted.add(placeId);
+      }
+      renderShortlistTray();
+      renderSideList();
+    }
+
+    function renderShortlistTray() {
+      const tray = document.getElementById("shortlist-tray");
+      const label = document.getElementById("shortlist-label");
+      const btn = document.getElementById("compare-btn");
+      if (!tray || !label || !btn) return;
+      const count = state.shortlisted.size;
+      tray.hidden = count === 0;
+      label.textContent = `${count} shortlisted for comparison`;
+      btn.textContent = `Compare (${count})`;
+    }
+
+    function renderSideList() {
+      const list = document.getElementById("side-list");
+      if (!list) return;
+      list.innerHTML = "";
+
+      state.places.forEach((place) => {
+        const hasCoords = typeof place.latitude === "number" && typeof place.longitude === "number";
+        const card = document.createElement("div");
+        card.className = "side-card" + (state.activeId === place.id ? " is-active" : "");
+        card.setAttribute("data-place-id", place.id);
+
+        const top = document.createElement("div");
+        top.className = "side-top";
+
+        const left = document.createElement("div");
+        left.style.cssText = "display:flex;align-items:center;gap:0.55rem;";
+        const badge = document.createElement("span");
+        badge.className = "pin-badge" + (hasCoords ? "" : " no-pin");
+        badge.textContent = hasCoords ? String(place.pin_number) : "No pin";
+        left.appendChild(badge);
+
+        const nameEl = document.createElement("div");
+        nameEl.style.cssText = "font-weight:650;font-size:0.92rem;";
+        nameEl.textContent = place.name;
+        left.appendChild(nameEl);
+        top.appendChild(left);
+
+        const isSaved = state.shortlisted.has(place.id);
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "sx-btn" + (isSaved ? " is-saved" : "");
+        saveBtn.textContent = isSaved ? "Saved" : "Save";
+        saveBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          toggleShortlist(place.id);
+        });
+        top.appendChild(saveBtn);
+        card.appendChild(top);
+
+        const metaBits = [];
+        if (typeof place.rating === "number") metaBits.push(`${place.rating.toFixed(1)}★`);
+        if (place.category) metaBits.push(place.category);
+        if (place.distance) metaBits.push(place.distance);
+        if (!hasCoords) metaBits.push("No coordinates");
+        if (metaBits.length > 0) {
+          const meta = document.createElement("div");
+          meta.className = "sx-meta";
+          meta.style.marginTop = "0.35rem";
+          meta.textContent = metaBits.join(" · ");
+          card.appendChild(meta);
+        }
+
+        if (place.address) {
+          const addr = document.createElement("div");
+          addr.className = "sx-meta";
+          addr.style.marginTop = "0.15rem";
+          addr.textContent = place.address;
+          card.appendChild(addr);
+        }
+
+        const footer = document.createElement("div");
+        footer.className = "btn-row";
+        footer.style.marginTop = "0.55rem";
+
+        const cluster = document.createElement("div");
+        cluster.className = "btn-cluster";
+        if (place.directions_url) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "sx-btn";
+          b.textContent = "Directions";
+          b.addEventListener("click", (e) => {
+            e.stopPropagation();
+            app.openLink({ url: place.directions_url });
+          });
+          cluster.appendChild(b);
+        }
+        if (place.website) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "sx-btn";
+          b.textContent = "Website";
+          b.addEventListener("click", (e) => {
+            e.stopPropagation();
+            app.openLink({ url: place.website });
+          });
+          cluster.appendChild(b);
+        }
+        footer.appendChild(cluster);
+
+        const cta = document.createElement("button");
+        cta.type = "button";
+        cta.className = "sx-btn is-primary";
+        cta.textContent = place.cta_label || "Ask agent";
+        cta.addEventListener("click", (e) => {
+          e.stopPropagation();
+          app.sendMessage({
+            role: "user",
+            content: [{ type: "text", text: place.ask_message }],
+          });
+        });
+        footer.appendChild(cta);
+        card.appendChild(footer);
+
+        card.addEventListener("mouseenter", () => {
+          setActivePlace(place.id);
+        });
+        card.addEventListener("click", () => {
+          setActivePlace(place.id);
+          if (map && hasCoords) {
+            map.flyTo({ center: [place.longitude, place.latitude], zoom: Math.max(map.getZoom(), 13.5) });
+            openPopupFor(place);
+          }
+        });
+
+        list.appendChild(card);
+      });
+    }
+
+    function renderMarkers() {
+      ensureMap();
+      if (!map) return;
+
+      for (const entry of markersById.values()) {
+        entry.marker.remove();
+      }
+      markersById.clear();
+
+      const bounds = new window.maplibregl.LngLatBounds();
+      let pinnedCount = 0;
+
+      state.places.forEach((place) => {
+        if (typeof place.latitude !== "number" || typeof place.longitude !== "number") {
+          return;
+        }
+        pinnedCount += 1;
+        const el = document.createElement("div");
+        el.className = "sx-pin-marker";
+        el.textContent = String(place.pin_number);
+        el.setAttribute("role", "button");
+        el.setAttribute("aria-label", `${place.pin_number}. ${place.name}`);
+
+        el.addEventListener("mouseenter", () => {
+          openPopupFor(place);
+        });
+        el.addEventListener("mouseleave", () => {
+          scheduleClosePopup();
+        });
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openPopupFor(place);
+        });
+
+        const marker = new window.maplibregl.Marker({ element: el })
+          .setLngLat([place.longitude, place.latitude])
+          .addTo(map);
+
+        markersById.set(place.id, { marker, el, place });
+        bounds.extend([place.longitude, place.latitude]);
+      });
+
+      if (pinnedCount === 1) {
+        const only = state.places.find((p) => typeof p.latitude === "number" && typeof p.longitude === "number");
+        if (only) {
+          map.setCenter([only.longitude, only.latitude]);
+          map.setZoom(13.5);
+        }
+      } else if (pinnedCount > 1) {
+        map.fitBounds(bounds, { padding: 56, maxZoom: 14.5, duration: 400 });
+      }
+    }
+
+    function renderPayload(data) {
+      if (!data || typeof data !== "object") return;
+      state.title = data.title || "Locations";
+      state.subtitle = data.subtitle || "";
+      const rawPlaces = Array.isArray(data.places) ? data.places : [];
+      let pinCounter = 0;
+      state.places = rawPlaces.map((p) => {
+        const hasCoords = typeof p.latitude === "number" && typeof p.longitude === "number";
+        if (hasCoords) pinCounter += 1;
+        return { ...p, pin_number: hasCoords ? pinCounter : null };
+      });
+
+      const titleEl = document.getElementById("title-text");
+      const subEl = document.getElementById("subtitle-text");
+      const eyeEl = document.getElementById("eyebrow-text");
+      if (titleEl) titleEl.textContent = state.title;
+      if (subEl) subEl.textContent = state.subtitle || "";
+      if (eyeEl) eyeEl.textContent = `${pinCounter} PINNED · ${state.places.length} TOTAL`;
+
+      renderSideList();
+      renderShortlistTray();
+      renderMarkers();
+    }
+
+    document.getElementById("compare-btn")?.addEventListener("click", () => {
+      const chosen = state.places.filter((p) => state.shortlisted.has(p.id));
+      if (chosen.length === 0) return;
+      const listText = chosen
+        .map((p) => `${p.name} (${p.category || p.kind}${p.address ? ", " + p.address : ""})`)
+        .join("; ");
+      app.sendMessage({
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `Compare these shortlisted places: ${listText}. Research additional fields of interest that matter for choosing between them (with sources), then call \`show_comparison\` to render a side-by-side comparison.`,
+          },
+        ],
+      });
+    });
+
+    app.ontoolinput = (params) => {
+      if (params?.arguments) {
+        renderPayload(params.arguments);
+      }
+    };
+
+    app.ontoolresult = (result) => {
+      if (result?.structuredContent) {
+        renderPayload(result.structuredContent);
+      }
+    };
+
+    app.onhostcontextchanged = (ctx) => {
+      applyContext(ctx);
+    };
+
+    ensureMap();
+    app.connect().then(() => {
+      applyContext(app.getHostContext());
+    }).catch(() => {});
+  </script>
+</body>
+</html>

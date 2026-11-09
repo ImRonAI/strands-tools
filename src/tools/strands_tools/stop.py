@@ -31,7 +31,7 @@ which signals the Strands runtime to terminate the current cycle cleanly.
 import logging
 from typing import Annotated, Any
 
-from strands import ToolContext, tool
+from strands import tool
 
 # Initialize logging and set paths
 logger = logging.getLogger(__name__)
@@ -43,7 +43,7 @@ def stop(
         str,
         "Optional reason for stopping the event loop cycle",
     ] = "No reason provided",
-    tool_context: ToolContext | None = None,
+    tool_context: Any = None,
 ) -> dict[str, Any]:
     """Stops the current event loop cycle by setting the stop_event_loop flag.
 

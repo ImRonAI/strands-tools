@@ -1,0 +1,785 @@
+/* ==========================================================================
+   Strands Curated UI — Host-Adaptive House Stylesheet (house.css)
+   Layers:
+     A. MCP Host Style Token Bridge & Derived Tokens (:root + .dark)
+     B. Built-in Prefab (.pf-*) Component Restyling
+     C. Signature Curated Component Classes (.sx-*)
+     D. Motion, Glass, Accessibility & Responsive Rules
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Layer A: Host Token Bridge & Derived Tokens
+   Maps MCP Apps 77 host style variables (--color-*, --font-*, --border-radius-*,
+   --shadow-*) onto Prefab's shadcn variables with a refined fallback palette.
+   -------------------------------------------------------------------------- */
+:root {
+  color-scheme: light;
+
+  /* Core surfaces & text bridged from MCP host style variables */
+  --background: var(--color-background-primary, oklch(0.992 0.002 265));
+  --foreground: var(--color-text-primary, oklch(0.185 0.012 265));
+  --card: var(--color-background-primary, oklch(1 0 0));
+  --card-foreground: var(--color-text-primary, oklch(0.185 0.012 265));
+  --popover: var(--color-background-primary, oklch(1 0 0));
+  --popover-foreground: var(--color-text-primary, oklch(0.185 0.012 265));
+
+  --muted: var(--color-background-secondary, oklch(0.962 0.005 265));
+  --muted-foreground: var(--color-text-secondary, oklch(0.51 0.018 265));
+  --secondary: var(--color-background-secondary, oklch(0.955 0.007 265));
+  --secondary-foreground: var(--color-text-primary, oklch(0.22 0.014 265));
+
+  /* Brand / primary accent bridged from host focus-ring or info token */
+  --primary: var(--color-ring-primary, oklch(0.54 0.21 262));
+  --primary-foreground: var(--color-text-inverse, oklch(0.99 0.002 265));
+  --ring: var(--color-ring-primary, oklch(0.54 0.21 262));
+
+  --accent: color-mix(in oklch, var(--primary) 10%, var(--card));
+  --accent-foreground: var(--color-text-primary, oklch(0.185 0.012 265));
+
+  /* Borders & inputs */
+  --border: var(--color-border-primary, oklch(0.905 0.008 265));
+  --input: var(--color-border-primary, oklch(0.905 0.008 265));
+
+  /* Semantic status colors */
+  --success: var(--color-text-success, oklch(0.55 0.16 152));
+  --warning: var(--color-text-warning, oklch(0.66 0.16 70));
+  --destructive: var(--color-text-danger, oklch(0.56 0.21 26));
+  --info: var(--color-text-info, oklch(0.55 0.19 250));
+
+  /* Radii & spacing */
+  --radius: var(--border-radius-lg, 0.875rem);
+  --sx-radius-sm: var(--border-radius-sm, 0.5rem);
+  --sx-radius-md: var(--border-radius-md, 0.675rem);
+  --sx-radius-lg: var(--border-radius-lg, 0.95rem);
+  --sx-radius-xl: var(--border-radius-xl, 1.25rem);
+  --sx-radius-pill: var(--border-radius-full, 9999px);
+  --card-padding-y: 1.125rem;
+  --layout-gap: 1rem;
+
+  /* Typography */
+  --sx-font-sans: var(
+    --font-sans,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Inter",
+    "Segoe UI",
+    Roboto,
+    sans-serif
+  );
+  --sx-font-mono: var(
+    --font-mono,
+    "SF Mono",
+    "JetBrains Mono",
+    ui-monospace,
+    monospace
+  );
+
+  /* Derived adaptive surfaces & elevations */
+  --sx-tint: color-mix(in oklch, var(--primary) 9%, var(--card));
+  --sx-tint-strong: color-mix(in oklch, var(--primary) 16%, var(--card));
+  --sx-border-subtle: color-mix(in oklch, var(--border) 78%, transparent);
+  --sx-border-accent: color-mix(in oklch, var(--primary) 34%, var(--border));
+  --sx-glow: 0 0 0 3px color-mix(in oklch, var(--primary) 20%, transparent);
+  --sx-surface-glass: color-mix(in oklch, var(--card) 84%, transparent);
+
+  --sx-elev-1: var(
+    --shadow-sm,
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 4px 12px -2px rgba(15, 23, 42, 0.06)
+  );
+  --sx-elev-2: var(
+    --shadow-md,
+    0 4px 10px -2px rgba(15, 23, 42, 0.06),
+    0 14px 28px -6px rgba(15, 23, 42, 0.1)
+  );
+  --sx-elev-3: var(
+    --shadow-lg,
+    0 10px 25px -5px rgba(15, 23, 42, 0.12),
+    0 24px 48px -12px rgba(15, 23, 42, 0.16)
+  );
+
+  /* Harmonized chart palette */
+  --chart-1: var(--primary);
+  --chart-2: oklch(0.62 0.17 195);
+  --chart-3: oklch(0.66 0.16 148);
+  --chart-4: oklch(0.7 0.16 75);
+  --chart-5: oklch(0.62 0.19 320);
+}
+
+.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --background: var(--color-background-primary, oklch(0.155 0.012 265));
+  --foreground: var(--color-text-primary, oklch(0.955 0.006 265));
+  --card: var(--color-background-secondary, oklch(0.195 0.014 265));
+  --card-foreground: var(--color-text-primary, oklch(0.955 0.006 265));
+  --popover: var(--color-background-secondary, oklch(0.205 0.015 265));
+  --popover-foreground: var(--color-text-primary, oklch(0.955 0.006 265));
+
+  --muted: var(--color-background-tertiary, oklch(0.245 0.015 265));
+  --muted-foreground: var(--color-text-secondary, oklch(0.68 0.016 265));
+  --secondary: var(--color-background-tertiary, oklch(0.255 0.016 265));
+  --secondary-foreground: var(--color-text-primary, oklch(0.94 0.006 265));
+
+  --primary: var(--color-ring-primary, oklch(0.68 0.18 262));
+  --primary-foreground: var(--color-text-inverse, oklch(0.15 0.014 265));
+  --ring: var(--color-ring-primary, oklch(0.68 0.18 262));
+
+  --accent: color-mix(in oklch, var(--primary) 15%, var(--card));
+  --accent-foreground: var(--color-text-primary, oklch(0.955 0.006 265));
+
+  --border: var(--color-border-primary, oklch(0.295 0.015 265));
+  --input: var(--color-border-primary, oklch(0.295 0.015 265));
+
+  --success: var(--color-text-success, oklch(0.72 0.16 152));
+  --warning: var(--color-text-warning, oklch(0.78 0.15 75));
+  --destructive: var(--color-text-danger, oklch(0.68 0.19 25));
+  --info: var(--color-text-info, oklch(0.7 0.16 248));
+
+  --sx-tint: color-mix(in oklch, var(--primary) 14%, var(--card));
+  --sx-tint-strong: color-mix(in oklch, var(--primary) 24%, var(--card));
+  --sx-border-subtle: color-mix(in oklch, var(--border) 82%, transparent);
+  --sx-border-accent: color-mix(in oklch, var(--primary) 45%, var(--border));
+  --sx-glow: 0 0 0 3px color-mix(in oklch, var(--primary) 28%, transparent);
+  --sx-surface-glass: color-mix(in oklch, var(--card) 82%, transparent);
+
+  --sx-elev-1: var(
+    --shadow-sm,
+    0 2px 6px rgba(0, 0, 0, 0.32),
+    0 8px 20px -4px rgba(0, 0, 0, 0.38)
+  );
+  --sx-elev-2: var(
+    --shadow-md,
+    0 6px 16px -2px rgba(0, 0, 0, 0.44),
+    0 18px 34px -8px rgba(0, 0, 0, 0.52)
+  );
+  --sx-elev-3: var(
+    --shadow-lg,
+    0 14px 32px -6px rgba(0, 0, 0, 0.55),
+    0 28px 56px -12px rgba(0, 0, 0, 0.65)
+  );
+}
+
+/* --------------------------------------------------------------------------
+   Layer B: Restyle Built-in Prefab (.pf-*) Components
+   Ensures no built-in component ever renders in a flat or unstyled state.
+   -------------------------------------------------------------------------- */
+html,
+body,
+.pf-app-root {
+  font-family: var(--sx-font-sans);
+  background-color: var(--background);
+  color: var(--foreground);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.pf-card {
+  background: var(--card);
+  color: var(--card-foreground);
+  border: 1px solid var(--sx-border-subtle);
+  border-radius: var(--sx-radius-lg);
+  box-shadow: var(--sx-elev-1);
+  overflow: hidden;
+}
+
+.pf-card-header {
+  padding: 1rem 1.15rem 0.5rem;
+}
+
+.pf-card-title {
+  font-weight: var(--font-weight-semibold, 600);
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+}
+
+.pf-card-description {
+  color: var(--muted-foreground);
+  font-size: var(--font-text-sm-size, 0.85rem);
+}
+
+.pf-card-content {
+  padding: 0.75rem 1.15rem 1rem;
+}
+
+.pf-card-footer {
+  padding: 0.75rem 1.15rem;
+  background: color-mix(in oklch, var(--muted) 42%, transparent);
+  border-top: 1px solid var(--sx-border-subtle);
+}
+
+.pf-button {
+  border-radius: var(--sx-radius-md);
+  font-weight: var(--font-weight-medium, 500);
+  letter-spacing: -0.005em;
+  min-height: 2.25rem;
+  transition:
+    transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 140ms ease,
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.pf-button:focus-visible {
+  outline: none;
+  box-shadow: var(--sx-glow);
+}
+
+.pf-button-variant-default {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklch, var(--primary) 94%, white) 0%,
+    var(--primary) 100%
+  );
+  color: var(--primary-foreground);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 3px color-mix(in oklch, var(--primary) 30%, transparent);
+}
+
+.pf-button-variant-outline {
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+}
+
+.pf-button-variant-outline:hover {
+  background: var(--sx-tint);
+  border-color: var(--sx-border-accent);
+}
+
+.pf-button-variant-secondary {
+  background: var(--sx-tint);
+  color: var(--foreground);
+  border: 1px solid color-mix(in oklch, var(--primary) 18%, transparent);
+}
+
+.pf-badge {
+  border-radius: var(--sx-radius-pill);
+  font-weight: var(--font-weight-medium, 500);
+  letter-spacing: 0.005em;
+  padding: 0.15rem 0.6rem;
+}
+
+.pf-badge-variant-secondary {
+  background: var(--sx-tint);
+  color: var(--foreground);
+  border: 1px solid color-mix(in oklch, var(--primary) 18%, transparent);
+}
+
+.pf-badge-variant-success {
+  background: color-mix(in oklch, var(--success) 15%, var(--card));
+  color: var(--success);
+  border: 1px solid color-mix(in oklch, var(--success) 32%, transparent);
+}
+
+.pf-badge-variant-warning {
+  background: color-mix(in oklch, var(--warning) 16%, var(--card));
+  color: var(--warning);
+  border: 1px solid color-mix(in oklch, var(--warning) 32%, transparent);
+}
+
+.pf-badge-variant-destructive {
+  background: color-mix(in oklch, var(--destructive) 14%, var(--card));
+  color: var(--destructive);
+  border: 1px solid color-mix(in oklch, var(--destructive) 30%, transparent);
+}
+
+.pf-badge-variant-info {
+  background: color-mix(in oklch, var(--info) 14%, var(--card));
+  color: var(--info);
+  border: 1px solid color-mix(in oklch, var(--info) 30%, transparent);
+}
+
+.pf-table-container {
+  border: 1px solid var(--sx-border-subtle);
+  border-radius: var(--sx-radius-lg);
+  background: var(--card);
+  box-shadow: var(--sx-elev-1);
+  overflow: auto;
+}
+
+.pf-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-table-header {
+  background: color-mix(in oklch, var(--muted) 70%, var(--card));
+}
+
+.pf-table-head {
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--muted-foreground);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.pf-table-cell {
+  padding: 0.8rem 1rem;
+  border-bottom: 1px solid var(--sx-border-subtle);
+  vertical-align: top;
+}
+
+.pf-table-row:last-child .pf-table-cell {
+  border-bottom: none;
+}
+
+.pf-table-row:hover .pf-table-cell {
+  background: color-mix(in oklch, var(--sx-tint) 55%, transparent);
+}
+
+.pf-accordion-item {
+  border-bottom: 1px solid var(--sx-border-subtle);
+}
+
+.pf-accordion-trigger {
+  font-weight: var(--font-weight-medium, 500);
+  padding: 0.65rem 0;
+  color: var(--foreground);
+}
+
+.pf-hover-card-content,
+.pf-popover-content,
+.pf-dialog-content {
+  background: var(--sx-surface-glass);
+  backdrop-filter: blur(14px) saturate(1.35);
+  -webkit-backdrop-filter: blur(14px) saturate(1.35);
+  border: 1px solid var(--sx-border-subtle);
+  border-radius: var(--sx-radius-lg);
+  box-shadow: var(--sx-elev-3);
+}
+
+.pf-alert {
+  border-radius: var(--sx-radius-lg);
+  border: 1px solid var(--sx-border-subtle);
+  box-shadow: var(--sx-elev-1);
+}
+
+/* --------------------------------------------------------------------------
+   Layer C: Signature Curated Component Classes (.sx-*)
+   -------------------------------------------------------------------------- */
+.sx-shell {
+  padding: 0.5rem 0.25rem 1.25rem;
+}
+
+.sx-header {
+  padding-bottom: 0.25rem;
+}
+
+.sx-eyebrow {
+  font-size: 0.72rem;
+  font-weight: var(--font-weight-semibold, 600);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--primary);
+}
+
+.sx-title {
+  font-size: var(--font-heading-lg-size, 1.35rem);
+  font-weight: var(--font-weight-bold, 700);
+  letter-spacing: -0.02em;
+  line-height: 1.22;
+  color: var(--foreground);
+}
+
+.sx-sub {
+  font-size: var(--font-text-sm-size, 0.875rem);
+  color: var(--muted-foreground);
+  line-height: 1.45;
+}
+
+/* Place / Provider Card */
+.sx-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: var(--card);
+  border: 1px solid var(--sx-border-subtle);
+  border-radius: var(--sx-radius-xl);
+  box-shadow: var(--sx-elev-1);
+  overflow: hidden;
+}
+
+.sx-media {
+  position: relative;
+  width: 100%;
+  height: 10.5rem;
+  overflow: hidden;
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, var(--primary) 22%, var(--muted)) 0%,
+    color-mix(in oklch, var(--primary) 8%, var(--card)) 100%
+  );
+  border-bottom: 1px solid var(--sx-border-subtle);
+}
+
+.sx-media-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.sx-monogram {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  background: radial-gradient(
+    circle at 25% 20%,
+    color-mix(in oklch, var(--primary) 28%, var(--card)) 0%,
+    color-mix(in oklch, var(--primary) 10%, var(--muted)) 100%
+  );
+  color: var(--primary);
+}
+
+.sx-media-top {
+  position: absolute;
+  top: 0.65rem;
+  left: 0.65rem;
+  right: 0.65rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  z-index: 2;
+}
+
+.sx-glass-pill {
+  background: var(--sx-surface-glass);
+  backdrop-filter: blur(10px) saturate(1.3);
+  -webkit-backdrop-filter: blur(10px) saturate(1.3);
+  border: 1px solid var(--sx-border-subtle);
+  box-shadow: var(--sx-elev-1);
+}
+
+.sx-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-weight: var(--font-weight-semibold, 600);
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+.sx-star {
+  color: oklch(0.76 0.17 78);
+}
+
+.sx-meta {
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.sx-summary {
+  font-size: 0.85rem;
+  line-height: 1.48;
+  color: var(--muted-foreground);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.sx-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+}
+
+.sx-cta {
+  border-radius: var(--sx-radius-pill);
+  font-weight: var(--font-weight-semibold, 600);
+  padding-inline: 0.95rem;
+}
+
+/* Sticky Shortlist Tray */
+.sx-tray {
+  position: sticky;
+  bottom: 0.75rem;
+  z-index: 20;
+  padding: 0.75rem 1.1rem;
+  border-radius: var(--sx-radius-xl);
+  background: var(--sx-surface-glass);
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  border: 1px solid var(--sx-border-accent);
+  box-shadow: var(--sx-elev-3);
+}
+
+/* Comparison L1 & L2/L3 */
+.sx-best {
+  background: color-mix(in oklch, var(--primary) 11%, var(--card)) !important;
+  border-left: 3px solid var(--primary);
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.sx-sticky-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--card);
+  font-weight: var(--font-weight-semibold, 600);
+  border-right: 1px solid var(--sx-border-subtle);
+}
+
+.sx-verdict {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, var(--primary) 13%, var(--card)) 0%,
+    var(--card) 100%
+  );
+  border: 1px solid var(--sx-border-accent);
+  border-radius: var(--sx-radius-xl);
+  padding: 1rem 1.2rem;
+  box-shadow: var(--sx-elev-1);
+}
+
+.sx-profile-card {
+  border-radius: var(--sx-radius-xl);
+  border: 1px solid var(--sx-border-subtle);
+  background: var(--card);
+  box-shadow: var(--sx-elev-2);
+}
+
+.sx-fit {
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-bold, 700);
+}
+
+.sx-fact-row {
+  padding: 0.45rem 0;
+  border-bottom: 1px dashed var(--sx-border-subtle);
+}
+
+.sx-fact-row:last-child {
+  border-bottom: none;
+}
+
+/* Weather Hero & Forecast */
+.sx-wx-hero {
+  border-radius: var(--sx-radius-xl);
+  border: 1px solid var(--sx-border-accent);
+  padding: 1.35rem 1.5rem;
+  box-shadow: var(--sx-elev-2);
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, var(--primary) 20%, var(--card)) 0%,
+    color-mix(in oklch, var(--info) 12%, var(--card)) 60%,
+    var(--card) 100%
+  );
+}
+
+.sx-wx-hero-clear {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, oklch(0.68 0.17 240) 24%, var(--card)) 0%,
+    color-mix(in oklch, oklch(0.8 0.15 80) 14%, var(--card)) 100%
+  );
+}
+
+.sx-wx-hero-cloudy {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, oklch(0.58 0.06 250) 22%, var(--card)) 0%,
+    var(--card) 100%
+  );
+}
+
+.sx-wx-hero-rain {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, oklch(0.52 0.16 245) 26%, var(--card)) 0%,
+    color-mix(in oklch, var(--primary) 12%, var(--card)) 100%
+  );
+}
+
+.sx-wx-hero-snow {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, oklch(0.75 0.09 230) 26%, var(--card)) 0%,
+    var(--card) 100%
+  );
+}
+
+.sx-wx-hero-storm {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, oklch(0.45 0.18 285) 28%, var(--card)) 0%,
+    color-mix(in oklch, var(--warning) 14%, var(--card)) 100%
+  );
+}
+
+.sx-wx-hero-night {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, oklch(0.32 0.12 268) 34%, var(--card)) 0%,
+    color-mix(in oklch, var(--primary) 14%, var(--card)) 100%
+  );
+}
+
+.sx-wx-temp {
+  font-size: 3.1rem;
+  font-weight: var(--font-weight-bold, 700);
+  letter-spacing: -0.04em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.sx-wx-metric {
+  border-radius: var(--sx-radius-lg);
+  background: color-mix(in oklch, var(--card) 88%, var(--muted));
+  border: 1px solid var(--sx-border-subtle);
+  padding: 0.85rem 1rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.sx-wx-day {
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--sx-radius-md);
+  border: 1px solid var(--sx-border-subtle);
+  background: color-mix(in oklch, var(--card) 92%, var(--muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.sx-wx-range-track {
+  position: relative;
+  height: 0.45rem;
+  width: 100%;
+  min-width: 6rem;
+  border-radius: var(--sx-radius-pill);
+  background: var(--muted);
+  overflow: hidden;
+}
+
+.sx-wx-range-fill {
+  height: 100%;
+  border-radius: var(--sx-radius-pill);
+  background: linear-gradient(
+    90deg,
+    oklch(0.64 0.16 230) 0%,
+    var(--primary) 50%,
+    oklch(0.72 0.17 65) 100%
+  );
+}
+
+/* Theme-switched weather icons (light vs dark SVG data URIs) */
+.sx-wx-icon-dark {
+  display: none !important;
+}
+.dark .sx-wx-icon-light,
+[data-theme="dark"] .sx-wx-icon-light {
+  display: none !important;
+}
+.dark .sx-wx-icon-dark,
+[data-theme="dark"] .sx-wx-icon-dark {
+  display: inline-block !important;
+}
+
+/* Empty & Skeleton States */
+.sx-empty {
+  text-align: center;
+  padding: 2.25rem 1.5rem;
+  border-radius: var(--sx-radius-xl);
+  border: 1px dashed var(--border);
+  background: color-mix(in oklch, var(--muted) 45%, var(--card));
+}
+
+.sx-skeleton {
+  border-radius: var(--sx-radius-md);
+  background: linear-gradient(
+    90deg,
+    var(--muted) 25%,
+    color-mix(in oklch, var(--muted) 60%, var(--card)) 50%,
+    var(--muted) 75%
+  );
+  background-size: 200% 100%;
+}
+
+/* --------------------------------------------------------------------------
+   Layer D: Motion, Reduced Transparency & Responsive Adjustments
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: no-preference) {
+  .sx-card {
+    transition:
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 180ms ease;
+    animation: sx-fade-up 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .sx-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--sx-elev-2);
+    border-color: var(--sx-border-accent);
+  }
+
+  .pf-button:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .sx-tray {
+    animation: sx-slide-up 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .sx-skeleton {
+    animation: sx-shimmer 1.6s infinite linear;
+  }
+
+  @keyframes sx-fade-up {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes sx-slide-up {
+    from {
+      opacity: 0;
+      transform: translateY(10px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes sx-shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .pf-hover-card-content,
+  .pf-popover-content,
+  .pf-dialog-content,
+  .sx-glass-pill,
+  .sx-tray {
+    background: var(--card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}

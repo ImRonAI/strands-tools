@@ -30,6 +30,9 @@ dependencies = [
     "litellm>=1.50.0",
     "ollama>=0.4.0",
     "mistralai>=1.0.0",
+    "writer-sdk>=3.0.0",
+    "a2a-sdk>=0.3.0",
+    "requests>=2.31.0",
     "pydantic-monty>=1.0.0",
     "google-api-python-client>=2.100.0",
     "google-auth-httplib2>=0.2.0",
@@ -74,6 +77,9 @@ build-backend = "setuptools.build_meta"
 where = ["src", "src/tools", "packages/server/src", "packages/client/src"]
 include = ["strands*", "agentskills*"]
 exclude = ["mcp*", "skills*", "research*", "_output*", "_scratch*", "tools*", "dist*"]
+
+[tool.setuptools.package-data]
+"strands_server.ui_components" = ["*.html"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

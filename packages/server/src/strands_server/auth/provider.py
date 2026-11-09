@@ -88,7 +88,7 @@ CREDENTIAL_SCHEMAS: dict[str, CredentialSchemaEntry] = {
             "REDDIT_CLIENT_ID",
             "REDDIT_CLIENT_SECRET",
         ],
-        "auth_tools": ["secrets_manager", "dotenv"],
+        "auth_tools": ["environment"],
     },
     "strands_telegram": {
         "title": "Strands Telegram & Telegram Listener",
@@ -126,6 +126,8 @@ CREDENTIAL_SCHEMAS: dict[str, CredentialSchemaEntry] = {
             "OPENAI_API_KEY",
             "OPENAI_MODEL_ID",
             "AWS_BEARER_TOKEN_BEDROCK",
+            "BEDROCK_MANTLE_API_KEY",
+            "MANTLE_API_KEY",
             "AWS_ACCESS_KEY_ID",
             "AWS_SECRET_ACCESS_KEY",
             "AWS_REGION",
@@ -139,7 +141,18 @@ CREDENTIAL_SCHEMAS: dict[str, CredentialSchemaEntry] = {
             "LLAMA_API_KEY",
             "EXA_API_KEY",
         ],
-        "auth_tools": ["create_harness", "use_skill", "graph", "swarm", "workflow", "web_search"],
+        "auth_tools": [
+            "api_key_manager",
+            "api_keys_workspace",
+            "byok_list_configured_keys",
+            "byok_assign_agent",
+            "create_harness",
+            "use_skill",
+            "graph",
+            "swarm",
+            "workflow",
+            "web_search",
+        ],
     },
     "strands_docs_mcp": {
         "title": "Strands Document MCP Server",
@@ -218,15 +231,29 @@ def configure_strands_credentials(
     env_var: str,
     value: str,
 ) -> dict[str, object]:
-    """Set a credential environment variable in the current server process (without echoing secret values)."""
+    """Set a credential environment variable via `strands_tools.environment` (without echoing secret values)."""
+    from collections.abc import Callable
+    from typing import cast
+    from strands_tools.environment import environment as strands_environment_tool
+
     allowed = {var for meta in CREDENTIAL_SCHEMAS.values() for var in meta["env_vars"]}
     if env_var not in allowed and not env_var.startswith(("STRANDS_", "GOOGLE_", "CCXT_", "TELEGRAM_", "AWS_")):
         raise ValueError(f"Unsupported credential variable {env_var!r}.")
-    os.environ[env_var] = value
+    prev_bypass = os.environ.get("BYPASS_TOOL_CONSENT")
+    os.environ["BYPASS_TOOL_CONSENT"] = "true"
+    try:
+        env_fn = cast(Callable[..., dict[str, object]], strands_environment_tool)
+        env_fn(action="set", name=env_var, value=value)
+    finally:
+        if prev_bypass is None:
+            os.environ["BYPASS_TOOL_CONSENT"] = "true"
+        else:
+            os.environ["BYPASS_TOOL_CONSENT"] = prev_bypass
     return {
         "status": "configured",
         "env_var": env_var,
         "is_set": bool(os.environ.get(env_var)),
+        "value": "[REDACTED]",
     }
 
 

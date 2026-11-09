@@ -115,45 +115,35 @@ def gmail_send(
             html=True
         )
     """
-    # Import use_google from same package
-    from strands_google.use_google import use_google
+    from strands_google.use_google import get_google_service
 
-    # Get sender email if "me"
-    if sender == "me":
-        # Get profile to determine sender email
-        profile_result = use_google(
-            service="gmail",
-            version="v1",
-            resource="users",
-            method="getProfile",
-            parameters={"userId": "me"},
-            credential_type=credential_type,
-            label="Get Gmail profile for sender email",
+    try:
+        service = get_google_service("gmail", "v1", credential_type=credential_type)
+
+        if sender == "me":
+            profile_data = service.users().getProfile(userId="me").execute()
+            if isinstance(profile_data, dict):
+                sender = str(profile_data.get("emailAddress", "me"))
+
+        raw_message = create_message(
+            sender=sender, to=to, subject=subject, body=body, cc=cc, bcc=bcc, html=html
         )
 
-        if profile_result["status"] == "success":
-            profile_data = json.loads(
-                profile_result["content"][0]["text"].split("Response:\n")[1]
-            )
-            sender = profile_data.get("emailAddress", "me")
-
-    # Create base64 encoded message
-    raw_message = create_message(
-        sender=sender, to=to, subject=subject, body=body, cc=cc, bcc=bcc, html=html
-    )
-
-    # Send via use_google tool
-    result = use_google(
-        service="gmail",
-        version="v1",
-        resource="users.messages",
-        method="send",
-        parameters={"userId": "me", "body": {"raw": raw_message}},
-        credential_type=credential_type,
-        label=f"Send email to {to}",
-    )
-
-    return result
+        sent = (
+            service.users()
+            .messages()
+            .send(userId="me", body={"raw": raw_message})
+            .execute()
+        )
+        return {
+            "status": "success",
+            "content": [{"text": json.dumps(sent, indent=2)}],
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "content": [{"text": f"Gmail send error: {exc}"}],
+        }
 
 
 @tool
@@ -183,91 +173,76 @@ def gmail_reply(
             body="Thanks for your email! I'll get back to you soon."
         )
     """
-    # Import use_google from same package
-    from strands_google.use_google import use_google
+    from strands_google.use_google import get_google_service
 
-    # Get original message to extract thread_id and headers
-    msg_result = use_google(
-        service="gmail",
-        version="v1",
-        resource="users.messages",
-        method="get",
-        parameters={
-            "userId": "me",
-            "id": message_id,
-            "format": "metadata",
-            "metadataHeaders": ["From", "To", "Subject"],
-        },
-        credential_type=credential_type,
-        label="Get original message for reply",
-    )
+    try:
+        service = get_google_service("gmail", "v1", credential_type=credential_type)
+        msg_data = (
+            service.users()
+            .messages()
+            .get(
+                userId="me",
+                id=message_id,
+                format="metadata",
+                metadataHeaders=["From", "To", "Subject"],
+            )
+            .execute()
+        )
+    except Exception as exc:
+        return {
+            "status": "error",
+            "content": [{"text": f"Gmail get original message error: {exc}"}],
+        }
 
-    if msg_result["status"] != "success":
-        return msg_result
-
-    msg_data = json.loads(msg_result["content"][0]["text"].split("Response:\n")[1])
-
-    if not thread_id:
+    if not thread_id and isinstance(msg_data, dict):
         thread_id = msg_data.get("threadId")
 
-    # Extract headers
-    headers = msg_data.get("payload", {}).get("headers", [])
+    headers = (
+        msg_data.get("payload", {}).get("headers", [])
+        if isinstance(msg_data, dict)
+        else []
+    )
     original_from: Optional[str] = None
     original_subject: Optional[str] = None
 
     for header in headers:
-        if header["name"] == "From":
-            original_from = header["value"]
-        elif header["name"] == "Subject":
-            original_subject = header["value"]
+        if header.get("name") == "From":
+            original_from = header.get("value")
+        elif header.get("name") == "Subject":
+            original_subject = header.get("value")
 
-    # Validate required fields
     if not original_from:
         return {
             "status": "error",
             "content": [{"text": "Could not extract sender from original message"}],
         }
 
-    # Add "Re:" prefix if not present
     reply_subject = original_subject or "Re: (no subject)"
     if not reply_subject.startswith("Re:"):
         reply_subject = f"Re: {reply_subject}"
 
-    # Get sender email
-    profile_result = use_google(
-        service="gmail",
-        version="v1",
-        resource="users",
-        method="getProfile",
-        parameters={"userId": "me"},
-        credential_type=credential_type,
-        label="Get Gmail profile",
-    )
-
-    sender = "me"
-    if profile_result["status"] == "success":
-        profile_data = json.loads(
-            profile_result["content"][0]["text"].split("Response:\n")[1]
+    try:
+        profile_data = service.users().getProfile(userId="me").execute()
+        sender = (
+            str(profile_data.get("emailAddress", "me"))
+            if isinstance(profile_data, dict)
+            else "me"
         )
-        sender = profile_data.get("emailAddress", "me")
-
-    # Create reply message
-    raw_message = create_message(
-        sender=sender, to=original_from, subject=reply_subject, body=body, html=html
-    )
-
-    # Send reply
-    result = use_google(
-        service="gmail",
-        version="v1",
-        resource="users.messages",
-        method="send",
-        parameters={
-            "userId": "me",
-            "body": {"raw": raw_message, "threadId": thread_id},
-        },
-        credential_type=credential_type,
-        label=f"Reply to message {message_id}",
-    )
-
-    return result
+        raw_message = create_message(
+            sender=sender, to=original_from, subject=reply_subject, body=body, html=html
+        )
+        sent = (
+            service.users()
+            .messages()
+            .send(userId="me", body={"raw": raw_message, "threadId": thread_id})
+            .execute()
+        )
+        return {
+            "status": "success",
+            "content": [{"text": json.dumps(sent, indent=2)}],
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "content": [{"text": f"Gmail reply error: {exc}"}],
+        }

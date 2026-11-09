@@ -11,7 +11,7 @@ from strands.models import Model
 
 # Default model configuration for Bedrock
 DEFAULT_MODEL_CONFIG = {
-    "model_id": os.getenv("STRANDS_MODEL_ID", "us.anthropic.claude-sonnet-4-20250514-v1:0"),
+    "model_id": os.getenv("STRANDS_MODEL_ID", "global.anthropic.claude-sonnet-5-3"),
     "max_tokens": int(os.getenv("STRANDS_MAX_TOKENS", "10000")),
     "boto_client_config": Config(
         read_timeout=int(os.getenv("STRANDS_BOTO_READ_TIMEOUT", "900")),
@@ -128,6 +128,8 @@ def _detect_default_provider() -> str:
         return "groq"
     if os.getenv("MISTRAL_API_KEY"):
         return "mistral"
+    if os.getenv("WRITER_API_KEY"):
+        return "writer"
     if os.getenv("LITELLM_API_KEY"):
         return "litellm"
     if os.getenv("OLLAMA_API_KEY") or os.getenv("OLLAMA_HOST"):
@@ -194,7 +196,7 @@ def create_model(provider: str = None, config: dict[str, Any] = None) -> Model:
         model_id = str(
             config.get("model_id")
             or os.getenv("GROQ_MODEL_ID")
-            or os.getenv("STRANDS_MODEL_ID", "llama-3.3-70b-versatile")
+            or os.getenv("STRANDS_MODEL_ID", "qwen/qwen3.8-27b")
         )
         raw_client_args = dict(config.get("client_args") or {})
         raw_client_args.setdefault("base_url", os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"))
@@ -212,7 +214,7 @@ def create_model(provider: str = None, config: dict[str, Any] = None) -> Model:
         model_id = str(
             config.get("model_id")
             or os.getenv("MISTRAL_MODEL_ID")
-            or os.getenv("STRANDS_MODEL_ID", "mistral-large-latest")
+            or os.getenv("STRANDS_MODEL_ID", "zai-glm-5-3-flash")
         )
         api_key = config.get("api_key") or (config.get("client_args") or {}).get("api_key") or os.getenv("MISTRAL_API_KEY")
         return MistralModel(api_key=api_key, model_id=model_id)
@@ -288,7 +290,7 @@ def get_provider_config(provider: str) -> dict[str, Any]:
 
     if provider == "bedrock":
         return {
-            "model_id": os.getenv("STRANDS_MODEL_ID", "us.anthropic.claude-sonnet-4-20250514-v1:0"),
+            "model_id": os.getenv("STRANDS_MODEL_ID", "global.anthropic.claude-sonnet-5-3"),
             "max_tokens": int(os.getenv("STRANDS_MAX_TOKENS", "10000")),
             "boto_client_config": Config(
                 read_timeout=900,
@@ -306,7 +308,7 @@ def get_provider_config(provider: str) -> dict[str, Any]:
                 "api_key": os.getenv("ANTHROPIC_API_KEY"),
             },
             "max_tokens": int(os.getenv("STRANDS_MAX_TOKENS", "10000")),
-            "model_id": os.getenv("STRANDS_MODEL_ID", "claude-sonnet-4-20250514"),
+            "model_id": os.getenv("STRANDS_MODEL_ID", "claude-sonnet-5-5"),
             "params": {
                 "temperature": float(os.getenv("STRANDS_TEMPERATURE", "1")),
             },
@@ -319,7 +321,7 @@ def get_provider_config(provider: str) -> dict[str, Any]:
 
         return {
             "client_args": client_args,
-            "model_id": os.getenv("STRANDS_MODEL_ID", "anthropic/claude-sonnet-4-20250514"),
+            "model_id": os.getenv("STRANDS_MODEL_ID", "claude-sonnet-5-5"),
             "params": {
                 "max_tokens": int(os.getenv("STRANDS_MAX_TOKENS", "10000")),
                 "temperature": float(os.getenv("STRANDS_TEMPERATURE", "1")),
@@ -341,13 +343,13 @@ def get_provider_config(provider: str) -> dict[str, Any]:
     elif provider == "ollama":
         return {
             "host": os.getenv("OLLAMA_HOST", "http://localhost:11434"),
-            "model_id": os.getenv("STRANDS_MODEL_ID", "qwen3:4b"),
+            "model_id": os.getenv("STRANDS_MODEL_ID", "kimi-k3"),
         }
 
     elif provider == "openai":
         return {
             "client_args": {"api_key": os.getenv("OPENAI_API_KEY")},
-            "model_id": os.getenv("STRANDS_MODEL_ID", "o4-mini"),
+            "model_id": os.getenv("STRANDS_MODEL_ID", "gpt-6.1-sol"),
             "params": {"max_completion_tokens": int(os.getenv("STRANDS_MAX_TOKENS", "10000"))},
         }
 
@@ -366,13 +368,13 @@ def get_provider_config(provider: str) -> dict[str, Any]:
                 "api_key": os.getenv("GROQ_API_KEY"),
                 "base_url": os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
             },
-            "model_id": os.getenv("GROQ_MODEL_ID", os.getenv("STRANDS_MODEL_ID", "llama-3.3-70b-versatile")),
+            "model_id": os.getenv("GROQ_MODEL_ID", os.getenv("STRANDS_MODEL_ID", "qwen/qwen3.8-27b")),
         }
 
     elif provider == "mistral":
         return {
             "api_key": os.getenv("MISTRAL_API_KEY"),
-            "model_id": os.getenv("MISTRAL_MODEL_ID", os.getenv("STRANDS_MODEL_ID", "mistral-large-latest")),
+            "model_id": os.getenv("MISTRAL_MODEL_ID", os.getenv("STRANDS_MODEL_ID", "zai-glm-5-3-flash")),
         }
 
     elif provider == "writer":
@@ -380,7 +382,7 @@ def get_provider_config(provider: str) -> dict[str, Any]:
             "client_args": {
                 "api_key": os.getenv("WRITER_API_KEY"),
             },
-            "model_id": os.getenv("STRANDS_MODEL_ID", "palmyra-x5"),
+            "model_id": os.getenv("STRANDS_MODEL_ID", "palmyra-x6"),
         }
 
     elif provider == "cohere":
@@ -432,71 +434,129 @@ def get_available_providers() -> list[str]:
 
 
 def get_provider_info(provider: str) -> dict[str, Any]:
-    """Get information about a specific model provider.
+    """Get information about a specific model provider, including its default model, failover chain, and full model list."""
+    from strands_harness.defaults import PROVIDER_DEFAULT_MODELS, PROVIDER_FALLBACK_MODELS, PROVIDER_MODELS
 
-    Args:
-        provider: Model provider name.
-
-    Returns:
-        Dictionary with provider information.
-    """
     provider_info = {
-        "bedrock": {
-            "name": "Amazon Bedrock",
-            "description": "Amazon's managed foundation model service",
-            "default_model": "us.anthropic.claude-sonnet-4-20250514-v1:0",
+        "google": {
+            "name": "Google Gemini (Interactions API)",
+            "description": "Google Gemini 4 & 3.x models via native Interactions API with capacity failover",
+            "default_model": PROVIDER_DEFAULT_MODELS["google"],
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["google"]),
+            "models": list(PROVIDER_MODELS["google"]),
+            "env_vars": ["GEMINI_API_KEY", "GOOGLE_API_KEY", "STRANDS_MODEL_ID"],
+        },
+        "gemini": {
+            "name": "Google Gemini (Interactions API)",
+            "description": "Google Gemini 4 & 3.x models via native Interactions API with capacity failover",
+            "default_model": PROVIDER_DEFAULT_MODELS["gemini"],
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["gemini"]),
+            "models": list(PROVIDER_MODELS["gemini"]),
+            "env_vars": ["GEMINI_API_KEY", "GOOGLE_API_KEY", "STRANDS_MODEL_ID"],
+        },
+        "openai": {
+            "name": "OpenAI (Responses API)",
+            "description": "OpenAI GPT-6.1, GPT-6.0, GPT-5.6, GPT-5.5, and GPT-5.4 models",
+            "default_model": "gpt-6.1-sol",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["openai"]),
+            "models": list(PROVIDER_MODELS["openai"]),
+            "env_vars": ["OPENAI_API_KEY", "OPENAI_MODEL_ID", "STRANDS_MODEL_ID", "STRANDS_MAX_TOKENS"],
+        },
+        "anthropic": {
+            "name": "Anthropic",
+            "description": "Direct access to Anthropic Claude 5.5, 5.3, 5.1, 5, and 4.8/4.7 models",
+            "default_model": "claude-sonnet-5-5",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["anthropic"]),
+            "models": list(PROVIDER_MODELS["anthropic"]),
             "env_vars": [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_MODEL_ID",
+                "STRANDS_MODEL_ID",
+                "STRANDS_MAX_TOKENS",
+                "STRANDS_TEMPERATURE",
+            ],
+        },
+        "xai": {
+            "name": "xAI Grok (Responses API)",
+            "description": "xAI Grok 4.7, 4.6, 4.5, 4.3, and 4.20 reasoning/multi-agent models",
+            "default_model": "grok-4.7",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["xai"]),
+            "models": list(PROVIDER_MODELS["xai"]),
+            "env_vars": ["XAI_API_KEY", "XAI_MODEL_ID", "XAI_BASE_URL", "STRANDS_MODEL_ID"],
+        },
+        "groq": {
+            "name": "Groq (Responses API)",
+            "description": "Groq LPU inference for Qwen 3.8, GPT-OSS, Llama 4, and DeepSeek models",
+            "default_model": "qwen/qwen3.8-27b",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["groq"]),
+            "models": list(PROVIDER_MODELS["groq"]),
+            "env_vars": ["GROQ_API_KEY", "GROQ_MODEL_ID", "GROQ_BASE_URL", "STRANDS_MODEL_ID"],
+        },
+        "mistral": {
+            "name": "Mistral AI",
+            "description": "Z.AI GLM-5.3 / 5.2, Mistral Large 4, Medium 3.5, Codestral, and Ministral 3 models",
+            "default_model": "zai-glm-5-3-flash",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["mistral"]),
+            "models": list(PROVIDER_MODELS["mistral"]),
+            "env_vars": ["MISTRAL_API_KEY", "MISTRAL_MODEL_ID", "STRANDS_MODEL_ID"],
+        },
+        "bedrock": {
+            "name": "Amazon Bedrock (Converse API)",
+            "description": "Amazon Bedrock Converse models across Anthropic Claude 5, OpenAI GPT-6, Grok, GLM-5, Kimi, Qwen 3, and Nova 2",
+            "default_model": "global.anthropic.claude-sonnet-5-3",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["bedrock"]),
+            "models": list(PROVIDER_MODELS["bedrock"]),
+            "env_vars": [
+                "BEDROCK_MODEL_ID",
                 "STRANDS_MODEL_ID",
                 "STRANDS_MAX_TOKENS",
                 "AWS_PROFILE",
                 "AWS_REGION",
             ],
         },
-        "anthropic": {
-            "name": "Anthropic",
-            "description": "Direct access to Anthropic's Claude models",
-            "default_model": "claude-sonnet-4-20250514",
-            "env_vars": [
-                "ANTHROPIC_API_KEY",
-                "STRANDS_MODEL_ID",
-                "STRANDS_MAX_TOKENS",
-                "STRANDS_TEMPERATURE",
-            ],
+        "bedrock-mantle": {
+            "name": "Amazon Bedrock Mantle (OpenAI Responses API)",
+            "description": "Amazon Bedrock Mantle serving OpenAI GPT-6.1/6.0/5.6, Claude 5.5, Grok 4.6, Kimi, and Qwen 3",
+            "default_model": "openai.gpt-6.1-sol",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["bedrock-mantle"]),
+            "models": list(PROVIDER_MODELS["bedrock-mantle"]),
+            "env_vars": ["BEDROCK_MANTLE_MODEL_ID", "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION"],
+        },
+        "ollama": {
+            "name": "Ollama",
+            "description": "Local and Ollama Cloud model inference (Kimi K3, Qwen 3.8, GLM-5.3, DeepSeek V3.1, GPT-OSS, Llama 4)",
+            "default_model": "kimi-k3",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["ollama"]),
+            "models": list(PROVIDER_MODELS["ollama"]),
+            "env_vars": ["OLLAMA_HOST", "OLLAMA_API_KEY", "OLLAMA_MODEL_ID", "STRANDS_MODEL_ID"],
         },
         "litellm": {
             "name": "LiteLLM",
-            "description": "Unified interface for multiple LLM providers",
-            "default_model": "anthropic/claude-sonnet-4-20250514",
+            "description": "Unified proxy and router interface across Claude 5.5, GPT-6.1, Gemini 4, Grok 4.7, Qwen 3.8, GLM-5.3, and Kimi K3",
+            "default_model": "claude-sonnet-5-5",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["litellm"]),
+            "models": list(PROVIDER_MODELS["litellm"]),
             "env_vars": [
                 "LITELLM_API_KEY",
                 "LITELLM_BASE_URL",
+                "LITELLM_MODEL_ID",
                 "STRANDS_MODEL_ID",
                 "STRANDS_MAX_TOKENS",
             ],
+        },
+        "writer": {
+            "name": "Writer",
+            "description": "Writer Palmyra X6, X5, X4, and domain-specialized enterprise models",
+            "default_model": "palmyra-x6",
+            "fallback_models": list(PROVIDER_FALLBACK_MODELS["writer"]),
+            "models": list(PROVIDER_MODELS["writer"]),
+            "env_vars": ["WRITER_API_KEY", "WRITER_MODEL_ID", "WRITER_BASE_URL", "STRANDS_MODEL_ID", "STRANDS_MAX_TOKENS"],
         },
         "llamaapi": {
             "name": "Llama API",
             "description": "Meta-hosted Llama model API service",
             "default_model": "llama3.1-405b",
             "env_vars": ["LLAMAAPI_API_KEY", "STRANDS_MODEL_ID", "STRANDS_MAX_TOKENS"],
-        },
-        "ollama": {
-            "name": "Ollama",
-            "description": "Local model inference server",
-            "default_model": "llama3",
-            "env_vars": ["OLLAMA_HOST", "STRANDS_MODEL_ID"],
-        },
-        "openai": {
-            "name": "OpenAI",
-            "description": "OpenAI's GPT models",
-            "default_model": "o4-mini",
-            "env_vars": ["OPENAI_API_KEY", "STRANDS_MODEL_ID", "STRANDS_MAX_TOKENS"],
-        },
-        "writer": {
-            "name": "Writer",
-            "description": "Writer models",
-            "default_model": "palmyra-x5",
-            "env_vars": ["WRITER_API_KEY", "STRANDS_MODEL_ID", "STRANDS_MAX_TOKENS"],
         },
         "cohere": {
             "name": "Cohere",

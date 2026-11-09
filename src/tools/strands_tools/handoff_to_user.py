@@ -38,7 +38,7 @@ import logging
 from typing import Annotated, Any
 
 from rich.panel import Panel
-from strands import ToolContext, tool
+from strands import tool
 
 from strands_tools.utils import console_util
 from strands_tools.utils.user_input import get_user_input
@@ -57,7 +57,7 @@ def handoff_to_user(
         bool,
         "Whether to stop the event loop (True) or wait for user input (False)",
     ] = False,
-    tool_context: ToolContext | None = None,
+    tool_context: Any = None,
 ) -> dict[str, Any]:
     """Hand off control from agent to user for confirmation, input, or complete task handoff.
 

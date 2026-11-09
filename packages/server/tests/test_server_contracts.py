@@ -101,22 +101,9 @@ def test_native_catalog_loads_required_capabilities_and_suites() -> None:
     ):
         assert name in tool_names, f"Missing Strands Fun Tool: {name}"
 
-    # 4. Strands Pack: exclude Google Workspace & Gemini tools; include YouTube & other native @tool functions
-    pack_tools = {
-        name: entry
-        for name, entry in catalog.items()
-        if (entry.meta or {}).get("domain_suite") == "strands_pack"
-    }
-    for excluded in EXCLUDED_STRANDS_PACK_GOOGLE_MODULES:
-        assert excluded not in pack_tools, f"Excluded pack tool {excluded} should not be in strands-pack"
-    for yt_tool in (
-        "youtube",
-        "youtube_read",
-        "youtube_write",
-        "youtube_analytics",
-        "youtube_transcript",
-    ):
-        assert yt_tool in tool_names, f"Missing YouTube tool from strands-pack: {yt_tool}"
+    # 4. Strands Pack: exclude duplicate Google wrappers (handled directly by use_google), include other tools
+    for excluded_google_mod in EXCLUDED_STRANDS_PACK_GOOGLE_MODULES - {"google_auth"}:
+        assert excluded_google_mod not in tool_names, f"Should have excluded wrapper: {excluded_google_mod}"
     for other_pack in ("discord", "github", "notion", "pdf", "qrcode_tool", "sqlite", "twilio_tool"):
         assert other_pack in tool_names, f"Missing pack tool: {other_pack}"
 
@@ -388,6 +375,7 @@ async def test_all_14_domain_workspaces_return_prefab_0_3(
         "ccxt",
         "inspect",
         "ecosystem",
+        "api_keys",
     )
     for domain in domains:
         res = await mcp_client.call_tool(
@@ -399,6 +387,91 @@ async def test_all_14_domain_workspaces_return_prefab_0_3(
         prefab_meta = sc.get("$prefab")
         assert _is_str_mapping(prefab_meta)
         assert prefab_meta.get("version") == "0.3", f"Workspace {domain} missing $prefab 0.3"
+
+
+async def test_byok_3_column_api_key_manager_and_zero_agent_secret_exposure(
+    mcp_client: Client[ClientTransport],
+) -> None:
+    """Verify the 3-column BYOK API Key Manager MCP App (`api_key_manager`) renders all 11 providers,
+    opens official consoles in a new tab (`target='_blank'` + `openLink`), allows multiple keys per provider,
+    and ensures the agent NEVER sees raw API key values via `environment` or `byok_list_configured_keys`.
+    """
+    from strands_harness.api_keys import (
+        PROVIDER_CONSOLE_SPECS,
+        add_provider_api_key,
+        clear_provider_api_keys,
+    )
+
+    ns = "mcp_contract_byok"
+    clear_provider_api_keys(namespace=ns)
+    secret_g1 = "AIzaSy-SUPER-SECRET-GOOGLE-KEY-ONE"
+    secret_g2 = "AIzaSy-SUPER-SECRET-GOOGLE-KEY-TWO"
+
+    add_provider_api_key(
+        provider="google",
+        api_key=secret_g1,
+        label="marketing_gemini",
+        project="marketing_q4",
+        model_id="google/gemini-4-argon",
+        assigned_agents=["marketing_agent"],
+        namespace=ns,
+    )
+    add_provider_api_key(
+        provider="google",
+        api_key=secret_g2,
+        label="fast_flash_key",
+        project="realtime_chat",
+        model_id="google/gemini-3.8-flash",
+        assigned_agents=["chat_agent"],
+        namespace=ns,
+    )
+
+    # 1. Verify `byok_add_api_key` is app-only (`visibility=["app"]`) and NOT exposed to the LLM agent
+    search_add = await mcp_client.call_tool("search", {"query": "byok_add_api_key"})
+    assert "byok_add_api_key" not in str(search_add.content)
+
+    # 2. Verify `api_key_manager` renders the 3-column Table with all 11 providers and new-tab console links
+    ui_res = await mcp_client.call_tool(
+        "execute",
+        {"code": f"return await call_tool('api_key_manager', {{'namespace': {ns!r}}})"},
+    )
+    assert not ui_res.is_error
+    sc = ui_res.structured_content or {}
+    prefab_meta = sc.get("$prefab")
+    assert _is_str_mapping(prefab_meta)
+    assert prefab_meta.get("version") == "0.3"
+
+    serialized_ui = json.dumps(sc)
+    assert secret_g1 not in serialized_ui
+    assert secret_g2 not in serialized_ui
+    assert '"type": "Table"' in serialized_ui
+    assert '"target": "_blank"' in serialized_ui
+    assert '"action": "openLink"' in serialized_ui
+    assert '"inputType": "password"' in serialized_ui
+    for spec in PROVIDER_CONSOLE_SPECS.values():
+        assert spec["display_name"] in serialized_ui
+        assert spec["console_url"] in serialized_ui
+
+    # 3. Verify neither `byok_list_configured_keys` nor `environment` ever exposes secret values to the agent
+    inspect_res = await mcp_client.call_tool(
+        "execute",
+        {
+            "code": (
+                f"byok_info = await call_tool('byok_list_configured_keys', {{'provider': 'google', 'namespace': {ns!r}}})\n"
+                "env_get = await call_tool('environment', {'action': 'get', 'name': 'GEMINI_API_KEY', 'masked': False})\n"
+                "env_list = await call_tool('environment', {'action': 'list', 'prefix': 'GEMINI_API_KEY', 'masked': False})\n"
+                "return {'byok': byok_info, 'env_get': env_get, 'env_list': env_list}"
+            )
+        },
+    )
+    assert not inspect_res.is_error
+    inspect_json = json.dumps(inspect_res.structured_content)
+    assert secret_g1 not in inspect_json
+    assert secret_g2 not in inspect_json
+    assert "[REDACTED]" in inspect_json
+    assert "marketing_q4" in inspect_json
+    assert "realtime_chat" in inspect_json
+    clear_provider_api_keys(namespace=ns)
 
 
 async def test_auth_status_and_credentials_configuration(
@@ -551,4 +624,208 @@ async def test_argument_completion_and_client_skill_utilities(
 
     downloaded_path = await download_skill(mcp_client, "file-processing", tmp_path)
     assert (downloaded_path / "SKILL.md").exists()
+
+
+async def test_inject_and_deploy_agent_concurrent_multi_user_and_web_connector_modes(
+    mcp_client: Client[ClientTransport],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `inject_agent`, `deploy_agent`, and `inject_agent_to_path` across:
+    1. Concurrent global users (US, Australia, Poland, Mexico) registering the same agent name simultaneously.
+    2. Local pathway materialization with SHA-256 verification and `is_relative_to` traversal guards.
+    3. Web Connector 1-line `pull_command` execution on a clean directory.
+    4. Cloud-to-cloud `deploy_agent` (A2A, MCP, and AgentCore targets) with and without a local `project_path`.
+    5. Cloud-to-cloud GitHub repository injection (`github_repo`).
+    """
+    import asyncio
+    import subprocess
+    from strands_client import inject_agent_to_path
+    from strands_graph_tool.agent_factory import (
+        deploy_agent,
+        get_agent_config,
+        inject_agent,
+        materialize_agent_bundle,
+    )
+
+    monkeypatch.setenv("STRANDS_AGENT_CONFIG_DIR", str(tmp_path / "config_store"))
+
+    # 1. Discoverability via `search` and `get_schema`
+    for tool_name in ("inject_agent", "deploy_agent"):
+        search_res = await mcp_client.call_tool("search", {"query": tool_name})
+        assert not search_res.is_error
+        assert tool_name in str(search_res.content)
+
+        schema_res = await mcp_client.call_tool("get_schema", {"tools": [tool_name]})
+        assert not schema_res.is_error
+        assert tool_name in str(schema_res.content)
+
+    # 2. Concurrent multi-user global injection (US, Australia, Poland, Mexico) with identical agent name
+    regions = ("us", "australia", "poland", "mexico")
+
+    async def _inject_for_region(region: str) -> dict[str, object]:
+        region_dir = tmp_path / "laptops" / region / "my_project"
+        return await inject_agent_to_path(
+            mcp_client,
+            region_dir,
+            name="brand_strategist",
+            namespace=region,
+            instructions=f"You are the {region.upper()} regional brand strategist.",
+            description=f"Regional agent for {region}",
+            mcp_server_url="https://mcp.strands.example.com/mcp/",
+        )
+
+    results = await asyncio.gather(*(_inject_for_region(r) for r in regions))
+
+    for region, res in zip(regions, results, strict=True):
+        assert res["status"] == "success"
+        assert res["namespace"] == region
+        region_dir = tmp_path / "laptops" / region / "my_project"
+        agent_json_file = region_dir / "agent.json"
+        agent_py_file = region_dir / "agent.py"
+        fastmcp_json_file = region_dir / "fastmcp.json"
+
+        assert agent_json_file.is_file()
+        assert agent_py_file.is_file()
+        assert fastmcp_json_file.is_file()
+
+        cfg_data = json.loads(agent_json_file.read_text(encoding="utf-8"))
+        assert cfg_data["instructions"] == f"You are the {region.upper()} regional brand strategist."
+        assert cfg_data["mcpServers"]["strands_tools"]["url"] == "https://mcp.strands.example.com/mcp/"
+
+        # Verify zero hardcoded host paths in generated agent.py
+        py_source = agent_py_file.read_text(encoding="utf-8")
+        assert "/Users/" not in py_source
+
+        # Verify server-side namespace isolation preserved each region's distinct config
+        stored_cfg = get_agent_config("brand_strategist", namespace=region)
+        assert stored_cfg is not None
+        assert stored_cfg["instructions"] == f"You are the {region.upper()} regional brand strategist."
+
+    # 3. Overwrite guard (default overwrite=False must refuse to clobber existing files)
+    us_dir = tmp_path / "laptops" / "us" / "my_project"
+    with pytest.raises(FileExistsError):
+        await inject_agent_to_path(
+            mcp_client,
+            us_dir,
+            name="brand_strategist",
+            namespace="us",
+            overwrite=False,
+        )
+
+    # 4. Path-traversal guard (`..` in name, namespace, or bundle path must fail closed)
+    bad_name_res = inject_agent(name="../escape", write_local=False)
+    assert bad_name_res["status"] == "error"
+    with pytest.raises(ValueError, match="Path traversal|escapes|outside"):
+        materialize_agent_bundle(
+            [{"path": "../escaped.py", "content": "x", "sha256": ""}],
+            tmp_path / "safe_root",
+        )
+
+    # 5. Web Connector Option A: One-command `pull_command` materializes bundle on a clean machine path
+    pull_target = tmp_path / "web_user_laptop" / "pulled_agent"
+    web_res = inject_agent(
+        name="web_strategist",
+        project_path=str(pull_target),
+        namespace="web_user",
+        instructions="Created from ChatGPT/Claude Web connector.",
+        write_local=False,
+    )
+    assert web_res["status"] == "success"
+    assert not pull_target.exists()
+    pull_cmd = str(web_res["pull_command"])
+    proc = subprocess.run(pull_cmd, shell=True, check=True, capture_output=True, text=True)
+    assert "Injected 3 files" in proc.stdout
+    assert (pull_target / "agent.json").is_file()
+    assert (pull_target / "agent.py").is_file()
+    assert (pull_target / "fastmcp.json").is_file()
+
+    # 6. Web Connector Option B: Cloud-to-Cloud `deploy_agent` (without local `project_path`) + Local `deploy_agent`
+    cloud_a2a = deploy_agent(
+        agent_name="brand_strategist",
+        namespace="poland",
+        target="a2a",
+        port=9123,
+    )
+    assert cloud_a2a["status"] == "success"
+    assert cloud_a2a["target"] == "a2a"
+    assert cloud_a2a["endpoint_url"] == "http://127.0.0.1:9123/"
+    assert cloud_a2a["agent_card_url"] == "http://127.0.0.1:9123/.well-known/agent-card.json"
+
+    local_mcp = deploy_agent(
+        project_path=str(us_dir),
+        namespace="us",
+        target="mcp",
+        port=8123,
+    )
+    assert local_mcp["status"] == "success"
+    assert local_mcp["target"] == "mcp"
+    assert local_mcp["entrypoint"] == "agent.py:mcp"
+
+    # AgentCore target delegation (with mocked configure/launch so no live AWS account is needed)
+    import importlib
+
+    ac_pkg = importlib.import_module("strands_agentcore_tools")
+
+    def _fake_configure(**kw: object) -> dict[str, object]:
+        return {
+            "status": "success",
+            "configured": str(kw.get("agent_name")),
+            "region": str(kw.get("region")),
+        }
+
+    def _fake_launch(**kw: object) -> dict[str, object]:
+        return {
+            "status": "success",
+            "launched": str(kw.get("agent_name")),
+            "mode": str(kw.get("mode")),
+        }
+
+    monkeypatch.setattr(ac_pkg, "configure", _fake_configure)
+    monkeypatch.setattr(ac_pkg, "launch", _fake_launch)
+    ac_res = deploy_agent(
+        project_path=str(us_dir),
+        namespace="us",
+        target="agentcore",
+        region="us-east-1",
+        launch_agentcore=True,
+    )
+    assert ac_res["status"] == "success"
+    assert ac_res["target"] == "agentcore"
+    assert ac_res["configure_result"] == {
+        "status": "success",
+        "configured": "brand_strategist",
+        "region": "us-east-1",
+    }
+    assert ac_res["launch_result"] == {
+        "status": "success",
+        "launched": "brand_strategist",
+        "mode": "codebuild",
+    }
+
+    # 7. Web Connector Option C: Cloud-to-Cloud GitHub repository injection (`github_repo`)
+    sp_pkg = importlib.import_module("strands_pack")
+
+    committed_paths: list[str] = []
+
+    def _fake_github(**kw: object) -> dict[str, object]:
+        committed_paths.append(str(kw.get("path")))
+        return {"success": True, "repo": kw.get("repo"), "path": kw.get("path"), "branch": kw.get("branch")}
+
+    monkeypatch.setattr(sp_pkg, "github", _fake_github)
+    gh_inject_res = inject_agent(
+        name="gh_agent",
+        namespace="mexico",
+        write_local=False,
+        github_repo="acme/branding-app",
+        github_branch="main",
+        github_path_prefix="agents/mexico_strategist",
+    )
+    assert gh_inject_res["status"] == "success"
+    assert committed_paths == [
+        "agents/mexico_strategist/agent.json",
+        "agents/mexico_strategist/agent.py",
+        "agents/mexico_strategist/fastmcp.json",
+    ]
+
 

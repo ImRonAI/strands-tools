@@ -42,8 +42,8 @@ from .model import BaseModelConfig, CacheConfig, CacheToolsConfig, Model
 logger = logging.getLogger(__name__)
 
 # See: `BedrockModel._get_default_model_with_warning` for why we need both
-DEFAULT_BEDROCK_MODEL_ID = "global.anthropic.claude-sonnet-4-6"
-_DEFAULT_BEDROCK_MODEL_ID = "{}.anthropic.claude-sonnet-4-6"
+DEFAULT_BEDROCK_MODEL_ID = "global.anthropic.claude-sonnet-5-3"
+_DEFAULT_BEDROCK_MODEL_ID = "{}.anthropic.claude-sonnet-5-3"
 DEFAULT_BEDROCK_REGION = "us-west-2"
 
 _BEDROCK_VIDEO_FORMAT_ALIASES = {

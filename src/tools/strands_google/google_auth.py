@@ -197,6 +197,7 @@ def google_auth(
 
     if creds:
         abs_token_path = os.path.abspath(token_file)
+        os.environ["GOOGLE_OAUTH_CREDENTIALS"] = abs_token_path
 
         # Test the credentials
         try:
