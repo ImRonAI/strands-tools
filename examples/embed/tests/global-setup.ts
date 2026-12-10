@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
  * Playwright global setup for the embed example.
  *
  * Same shape as `packages/app/tests/e2e/global-setup.ts`: the python fixture
- * (the real Oubliai server over a mocked Telnyx transport) binds an ephemeral
+ * (the real Strands server behind a static test token) binds an ephemeral
  * port and announces it on stdout, so nothing here can be a static
  * `webServer` entry. This setup spawns, in order:
  *
@@ -199,7 +199,7 @@ export default async function globalSetup(): Promise<void> {
       "utf8",
     );
     for (const child of children) child.unref();
-    process.env.OUBLIAI_EMBED_MCP_URL = proxyUrl;
+    process.env["OUBLIAI_EMBED_MCP_URL"] = proxyUrl;
     process.stdout.write(
       `[setup] fixture ready, sandbox :8081 and embed :${EMBED_PORT} responding\n`,
     );

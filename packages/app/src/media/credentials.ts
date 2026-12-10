@@ -45,7 +45,7 @@ function tokenFrom(value: unknown): string | undefined {
   }
   if (!isRecord(value)) return undefined;
 
-  return tokenFrom(value.token) ?? tokenFrom(value.result) ?? tokenFrom(value.data);
+  return tokenFrom(value["token"]) ?? tokenFrom(value["result"]) ?? tokenFrom(value["data"]);
 }
 
 function executeCode(tool: string, arguments_: Record<string, unknown>): string {
@@ -72,10 +72,10 @@ export async function mintRoomToken(
 ): Promise<RoomToken> {
   const arguments_: Record<string, unknown> = { room_id: roomId };
   if (options.tokenTtlSecs !== undefined) {
-    arguments_.token_ttl_secs = options.tokenTtlSecs;
+    arguments_["token_ttl_secs"] = options.tokenTtlSecs;
   }
   if (options.refreshTokenTtlSecs !== undefined) {
-    arguments_.refresh_token_ttl_secs = options.refreshTokenTtlSecs;
+    arguments_["refresh_token_ttl_secs"] = options.refreshTokenTtlSecs;
   }
 
   const result = await callExecute(
@@ -86,10 +86,10 @@ export async function mintRoomToken(
   const token = tokenFrom(payload);
   if (!token) throw new Error("Room token response did not contain a token");
 
-  const data = isRecord(payload) && isRecord(payload.data) ? payload.data : payload;
+  const data = isRecord(payload) && isRecord(payload["data"]) ? payload["data"] : payload;
   const expiresAt =
-    isRecord(data) && typeof data.token_expires_at === "string"
-      ? data.token_expires_at
+    isRecord(data) && typeof data["token_expires_at"] === "string"
+      ? data["token_expires_at"]
       : undefined;
   return expiresAt ? { token, expiresAt } : { token };
 }

@@ -7,8 +7,8 @@ import {
 } from "../../src/media/credentials.js";
 
 async function withClient<T>(run: (client: Awaited<ReturnType<typeof createOubliaiMcpClient>>) => Promise<T>): Promise<T> {
-  const url = process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl");
-  const token = process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken");
+  const url = process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl");
+  const token = process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken");
   const client = await createOubliaiMcpClient({ url, token });
 
   try {

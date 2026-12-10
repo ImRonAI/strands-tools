@@ -38,7 +38,7 @@ export function extractToolParts(message: UIMessage): AppToolPart[] {
   for (const part of message.parts) {
     if (!("toolMetadata" in part) || !isRecord(part.toolMetadata)) continue;
 
-    const app = appMetadata(part.toolMetadata.app);
+    const app = appMetadata(part.toolMetadata["app"]);
     if (app !== undefined) appParts.push({ ...part, app });
   }
 

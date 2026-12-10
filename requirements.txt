@@ -1,11 +1,13 @@
 fastmcp[apps,code-mode,tasks]==4.1.0
 mcp==2.3.0
 mcp-types==2.3.0
-prefab-ui==0.20.2
+prefab-ui==0.21.1
 httpx2==2.13.1
 fastmcp-tasks==4.1.0
 py-key-value-aio[filetree,redis,wrappers-encryption]==0.4.6
 deno==2.9.7
+strands-harness==0.3.4
+strands-agents[a2a,mistral,gemini]==1.64.0
 boto3>=1.34.0
 botocore>=1.34.0
 docstring-parser>=0.15
@@ -52,3 +54,5 @@ html2text>=2024.2.26
 sqlalchemy>=2.0.0
 sqlglot>=25.0.0
 tenacity>=8.2.0
+apify-client>=2.0.0,<3.0.0
+polite-http>=0.1.4

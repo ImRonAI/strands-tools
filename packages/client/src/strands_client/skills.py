@@ -131,8 +131,6 @@ async def inject_agent_to_path(
     description: str = "",
     model: str | None = None,
     tools: list[str] | None = None,
-    gemini_tools: list[str | Mapping[str, object]] | None = None,
-    xai_tools: list[str | Mapping[str, object]] | None = None,
     skills: bool | str | list[str] = True,
     mcp_server_url: str | None = None,
     overwrite: bool = False,
@@ -154,22 +152,13 @@ async def inject_agent_to_path(
         "write_local": False,
         "overwrite": overwrite,
     }
+    _ = model
     if config is not None:
         args["config"] = dict(config) if isinstance(config, Mapping) else config
     if instructions is not None:
         args["instructions"] = instructions
-    if model is not None:
-        args["model"] = model
     if tools is not None:
         args["tools"] = list(tools)
-    if gemini_tools is not None:
-        args["gemini_tools"] = [
-            dict(t) if isinstance(t, Mapping) else t for t in gemini_tools
-        ]
-    if xai_tools is not None:
-        args["xai_tools"] = [
-            dict(t) if isinstance(t, Mapping) else t for t in xai_tools
-        ]
     if mcp_server_url is not None:
         args["mcp_server_url"] = mcp_server_url
 

@@ -1,7 +1,6 @@
 # pyright: strict
 from strands_client.auth import bearer, file_token_storage, oauth
 from strands_client.catalog import (
-    MODEL_VISIBLE_TOOLS,
     execute,
     get_schema,
     get_tags,
@@ -62,7 +61,6 @@ from strands_client.workspaces import (
 __all__ = [
     "DEFAULT_REA_DIR",
     "LogRecorder",
-    "MODEL_VISIBLE_TOOLS",
     "NotificationRecorder",
     "OubliaiConnection",
     "ProgressEvent",

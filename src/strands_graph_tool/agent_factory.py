@@ -11,8 +11,6 @@ Grounded in:
 3. `strands.agent.Agent.as_tool()` (`_AgentAsTool`)
 4. `strands.multiagent.spec.Preset` & `AgentSpec`
 5. `agentskills.tool.agent_skill` (`use_skill` Pattern #3 isolated skill sub-agent tool)
-6. `strands.models.gemini_interactions.GeminiInteractionsModel` + `ModelRouter`
-   (`gemini-4-argon` -> `gemini-3.8-flash` -> `gemini-3.5-flash-lite`)
 """
 
 from __future__ import annotations
@@ -31,19 +29,14 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, TypeGuard, cast
 
-from pydantic import BaseModel
-from strands import Agent, tool
+from strands import Agent
+# strands 1.64.0 declares `JSONSchema = dict` (strands/types/tools.py), which strict mode reads as unknown.
+from strands import tool  # pyright: ignore[reportUnknownVariableType]
 from strands.models import Model, ModelRouter
-from strands.models.gemini_interactions import GeminiInteractionsModel
 from strands.multiagent.spec import Preset
-from strands_harness import defaults as harness_defaults
-from strands_harness.models import resolve_model
-from strands_harness.types.agent import Effort
 
 ConfigDict = dict[str, object]
 ConfigMapping = Mapping[str, object]
-GeminiToolSpec = str | Mapping[str, object] | BaseModel
-XaiToolSpec = str | Mapping[str, object]
 ModelFactory = Callable[[], Model | ModelRouter | object]
 
 
@@ -56,31 +49,6 @@ def is_object_sequence(val: object) -> TypeGuard[Sequence[object]]:
     """Narrow an arbitrary object to a non-string `Sequence[object]`."""
     return isinstance(val, Sequence) and not isinstance(val, (str, bytes))
 
-
-def coerce_gemini_tools(raw: object) -> list[GeminiToolSpec] | None:
-    """Coerce a raw gemini_tools sequence into a typed `list[GeminiToolSpec]`."""
-    if not is_object_sequence(raw):
-        return None
-    result: list[GeminiToolSpec] = []
-    for item in raw:
-        if isinstance(item, (str, BaseModel)):
-            result.append(item)
-        elif is_config_mapping(item):
-            result.append(dict(item))
-    return result
-
-
-def coerce_xai_tools(raw: object) -> list[XaiToolSpec] | None:
-    """Coerce a raw xai_tools sequence into a typed `list[XaiToolSpec]`."""
-    if not is_object_sequence(raw):
-        return None
-    result: list[XaiToolSpec] = []
-    for item in raw:
-        if isinstance(item, str):
-            result.append(item)
-        elif is_config_mapping(item):
-            result.append(dict(item))
-    return result
 
 # Registered named JSON/dict agent configurations for reuse across tools and formations
 _REGISTERED_AGENT_CONFIGS: dict[str, tuple[ConfigDict, Path | None]] = {}
@@ -167,6 +135,11 @@ def register_factory_tools(tools: Mapping[str, object]) -> None:
 def get_factory_tool(name: str) -> object | None:
     """Return a registered tool object by name if present."""
     return _FACTORY_TOOL_REGISTRY.get(name.strip())
+
+
+def get_factory_tools() -> dict[str, object]:
+    """Return every registered tool object by name."""
+    return dict(_FACTORY_TOOL_REGISTRY)
 
 _HARNESS_SPECIFIC_KEYS: frozenset[str] = frozenset(
     {
@@ -438,180 +411,43 @@ def _resolve_single_tool(
     raise ValueError(f"Unknown or unresolvable tool '{name}' in agent configuration.")
 
 
-_SUPPORTED_PROVIDER_PREFIXES = (
-    "google/",
-    "google",
-    "gemini/",
-    "gemini-",
-    "gemini",
-    "xai/",
-    "xai",
-    "grok-",
-    "groq/",
-    "groq",
-    "llama-3.3-",
-    "llama-3.1-",
-    "deepseek-r1-distill-",
-    "qwen-qwq-",
-    "qwen/",
-    "qwen",
-    "anthropic/",
-    "anthropic",
-    "claude-",
-    "openai/",
-    "openai",
-    "gpt-",
-    "o1",
-    "o3",
-    "o4",
-    "mistral/",
-    "mistral-",
-    "mistral",
-    "codestral-",
-    "pixtral-",
-    "ministral-",
-    "zai-glm-",
-    "glm-",
-    "bedrock/",
-    "bedrock-mantle/",
-    "bedrock-mantle",
-    "bedrock",
-    "openai.gpt-",
-    "litellm/",
-    "litellm",
-    "ollama/",
-    "ollama",
-    "kimi-",
-    "writer/",
-    "writer",
-    "palmyra-",
-)
-
-
-def _resolve_gemini_or_configured_model(
+def _configured_model(
     cfg_dict: ConfigMapping,
     *,
     parent_agent: Agent | None,
     model_factories: Mapping[str, ModelFactory] | None,
-    gemini_tools: Sequence[GeminiToolSpec] | None,
-    xai_tools: Sequence[XaiToolSpec] | None,
-    effort: Effort,
 ) -> object:
-    """Resolve the model for an agent configuration, defaulting to the active provider or Gemini failover ModelRouter."""
-    raw_key_id = cfg_dict.get("api_key_id") or cfg_dict.get("key_id")
-    api_key_id = raw_key_id.strip() if isinstance(raw_key_id, str) and raw_key_id.strip() else None
-    raw_project = cfg_dict.get("project")
-    project = raw_project.strip() if isinstance(raw_project, str) and raw_project.strip() else None
-    raw_agent_name = cfg_dict.get("name") or cfg_dict.get("id")
-    agent_name = raw_agent_name.strip() if isinstance(raw_agent_name, str) and raw_agent_name.strip() else None
-    raw_ns = cfg_dict.get("namespace")
-    namespace = raw_ns.strip() if isinstance(raw_ns, str) and raw_ns.strip() else "default"
+    """Return the configured model in the form `create_harness(model=...)` and `Agent(model=...)` accept.
 
-    model_id_key = cfg_dict.get("model_id")
-    if isinstance(model_id_key, str) and model_id_key.strip():
-        mid = model_id_key.strip()
-        if model_factories and mid in model_factories:
-            return model_factories[mid]()
-        if mid.startswith(_SUPPORTED_PROVIDER_PREFIXES):
-            if mid.startswith("gemini/"):
-                spec = f"google/{mid.split('/', 1)[1]}"
-            elif mid.startswith("gemini-"):
-                spec = f"google/{mid}"
-            else:
-                spec = mid
-            return resolve_model(
-                spec,
-                harness_defaults.DEFAULT_MODEL,
-                effort=effort,
-                gemini_tools=gemini_tools,
-                xai_tools=xai_tools,
-                api_key_id=api_key_id,
-                project=project,
-                agent_name=agent_name,
-                namespace=namespace,
-            )
-        raise ValueError(f"Unknown model_id: {mid}")
-
-    if "model" in cfg_dict and cfg_dict["model"] is not None:
-        raw_model = cfg_dict["model"]
-        if isinstance(raw_model, str):
-            m_str = raw_model.strip()
-            if model_factories and m_str in model_factories:
-                return model_factories[m_str]()
-            if m_str.startswith(("google/", "gemini/", "gemini-")):
-                spec = (
-                    f"google/{m_str.split('/', 1)[1]}"
-                    if m_str.startswith("gemini/")
-                    else (m_str if "/" in m_str else f"google/{m_str}")
-                )
-                return resolve_model(
-                    spec,
-                    harness_defaults.DEFAULT_MODEL,
-                    effort=effort,
-                    gemini_tools=gemini_tools,
-                    xai_tools=xai_tools,
-                    api_key_id=api_key_id,
-                    project=project,
-                    agent_name=agent_name,
-                    namespace=namespace,
-                )
-            if "/" in m_str or ":" in m_str or m_str.startswith(_SUPPORTED_PROVIDER_PREFIXES):
-                return resolve_model(
-                    m_str,
-                    harness_defaults.DEFAULT_MODEL,
-                    effort=effort,
-                    gemini_tools=gemini_tools,
-                    xai_tools=xai_tools,
-                    api_key_id=api_key_id,
-                    project=project,
-                    agent_name=agent_name,
-                    namespace=namespace,
-                )
-            return m_str
-        if is_config_mapping(raw_model):
-            nested_id = str(raw_model.get("model_id") or raw_model.get("model") or "gemini-4-argon")
-            if nested_id.startswith(("xai/", "grok-")):
-                nested_xai_tools = coerce_xai_tools(raw_model.get("xai_tools") or raw_model.get("tools")) or xai_tools
-                return resolve_model(
-                    nested_id,
-                    harness_defaults.DEFAULT_MODEL,
-                    effort=effort,
-                    xai_tools=nested_xai_tools,
-                    api_key_id=api_key_id,
-                    project=project,
-                    agent_name=agent_name,
-                    namespace=namespace,
-                )
-            clean_id = nested_id.split("/", 1)[1] if "/" in nested_id else nested_id
-            nested_tools = coerce_gemini_tools(raw_model.get("gemini_tools")) or (
-                list(gemini_tools) if gemini_tools is not None else None
-            )
-            nested_params = raw_model.get("params")
-            return GeminiInteractionsModel(
-                model_id=clean_id,
-                params=(
-                    {str(k): v for k, v in nested_params.items()}
-                    if is_config_mapping(nested_params)
-                    else None
-                ),
-                gemini_tools=nested_tools,
-            )
-        return raw_model
-
+    A name registered with `configure_models` builds that model. Any other value (a
+    `provider/name` string, a bare Bedrock id, a `Model` instance) is passed on unchanged
+    for the SDK to resolve. With no model configured the parent agent's model is reused,
+    and `None` leaves the choice to the SDK default.
+    """
+    model_id = cfg_dict.get("model_id")
+    raw: object = (
+        model_id.strip()
+        if isinstance(model_id, str) and model_id.strip()
+        else cfg_dict.get("model")
+    )
+    if isinstance(raw, str):
+        name = raw.strip()
+        if model_factories and name in model_factories:
+            return model_factories[name]()
+        return name
+    if raw is not None:
+        return raw
     if parent_agent is not None and getattr(parent_agent, "model", None) is not None:
         return parent_agent.model
+    try:
+        from .graph import get_session_model
 
-    return resolve_model(
-        None,
-        harness_defaults.DEFAULT_MODEL,
-        effort=effort,
-        gemini_tools=gemini_tools,
-        xai_tools=xai_tools,
-        api_key_id=api_key_id,
-        project=project,
-        agent_name=agent_name,
-        namespace=namespace,
-    )
+        session_model = get_session_model()
+        if session_model is not None:
+            return session_model
+    except Exception:
+        pass
+    return None
 
 
 def resolve_agent_tools(
@@ -726,6 +562,12 @@ def build_agent_from_config(
     combined_raw_tools: list[object] = list(raw_cfg_tools) if is_object_sequence(raw_cfg_tools) else []
     if extra_tools:
         combined_raw_tools.extend(extra_tools)
+    elif raw_cfg_tools is None and parent_agent is not None and hasattr(parent_agent, "tool_registry"):
+        combined_raw_tools.extend(
+            tool_obj
+            for tool_name, tool_obj in parent_agent.tool_registry.registry.items()
+            if tool_name not in ("agent_from_config", "handoff_to_agent")
+        )
 
     raw_subagents = cfg_dict.get("subagents")
     subagents_seq: Sequence[object] | None = raw_subagents if is_object_sequence(raw_subagents) else None
@@ -739,24 +581,10 @@ def build_agent_from_config(
         for_swarm=for_swarm,
     )
 
-    raw_gemini_tools = cfg_dict.get("gemini_tools") or cfg_dict.get("geminiTools")
-    gemini_tools = coerce_gemini_tools(raw_gemini_tools)
-    raw_xai_tools = cfg_dict.get("xai_tools") or cfg_dict.get("xaiTools")
-    xai_tools = coerce_xai_tools(raw_xai_tools)
-    raw_effort = cfg_dict.get("effort")
-    effort_val: Effort = (
-        raw_effort
-        if raw_effort in ("auto", "off", "minimal", "low", "medium", "high", "xhigh", "max")
-        else harness_defaults.DEFAULT_EFFORT
-    )
-
-    explicit_model = _resolve_gemini_or_configured_model(
+    explicit_model = _configured_model(
         cfg_dict,
         parent_agent=parent_agent,
         model_factories=effective_factories,
-        gemini_tools=gemini_tools,
-        xai_tools=xai_tools,
-        effort=effort_val,
     )
 
     if chosen_engine == "harness":
@@ -795,10 +623,6 @@ def build_agent_from_config(
         )
         if explicit_model is not None:
             harness_kwargs["model"] = explicit_model
-        if gemini_tools is not None:
-            harness_kwargs["gemini_tools"] = gemini_tools
-        if xai_tools is not None:
-            harness_kwargs["xai_tools"] = xai_tools
         if resolved_tools:
             harness_kwargs["tools"] = resolved_tools
         if not session:
@@ -806,12 +630,6 @@ def build_agent_from_config(
             harness_kwargs.setdefault("memory", False)
         if cfg_dict.get("include_default_tools") is False and "builtin_tools" not in harness_kwargs:
             harness_kwargs["builtin_tools"] = []
-        if isinstance(explicit_model, Model) and not isinstance(
-            explicit_model, GeminiInteractionsModel
-        ):
-            # A custom Model instance (e.g. StubModel) does not have native provider web_search
-            if "builtin_tools" not in harness_kwargs:
-                harness_kwargs["builtin_tools"] = {"web_search": False}
         harness_kwargs.pop("agent_config", None)
         harness_kwargs.setdefault("callback_handler", None)
         harness_kwargs["name"] = node_name
@@ -1333,11 +1151,7 @@ def inject_agent(
     instructions: str | None = None,
     description: str = "",
     model: str | None = None,
-    api_key_id: str | None = None,
-    project: str | None = None,
     tools: list[str] | None = None,
-    gemini_tools: list[GeminiToolSpec] | None = None,
-    xai_tools: list[XaiToolSpec] | None = None,
     skills: bool | str | list[str] = True,
     mcp_server_url: str | None = None,
     namespace: str = "default",
@@ -1363,12 +1177,8 @@ def inject_agent(
         config: Base agent configuration dict, inline JSON string, JSON file path, or registered config name.
         instructions: System prompt / instructions for the agent.
         description: Human-readable description of the agent's role.
-        model: Model identifier (defaults to `google/gemini-4-argon` with capacity failover router).
-        api_key_id: Optional scoped BYOK key identifier (never the secret key itself).
-        project: Optional project tag for scoped API key selection and spend tracking.
+        model: Model identifier, passed to `create_harness(model=...)` unchanged. Omitted uses the harness default.
         tools: Optional list of Strands tool names to attach.
-        gemini_tools: Optional list of native Gemini Interactions API tools (e.g. ["google_search", "code_execution"]).
-        xai_tools: Optional list of native xAI Grok tools.
         skills: Agent skills setting (True, False, path, or list of skill names).
         mcp_server_url: Optional remote MCP server URL to wire into `agent.json`'s `mcpServers` block.
         namespace: Caller/tenant namespace for concurrent multi-user isolation (default "default").
@@ -1401,55 +1211,25 @@ def inject_agent(
                 or f"You are {safe_name}, a helpful and capable AI agent."
             )
         )
-        from strands_harness.api_keys import resolve_agent_model_and_key
-        from strands_harness.models import resolve_default_model_spec_from_env
-
-        assigned_spec = resolve_agent_model_and_key(safe_name, namespace=safe_ns)
-        assigned_model = assigned_spec.get("model_id") if assigned_spec is not None else None
-        assigned_key_id = assigned_spec.get("key_id") if assigned_spec is not None else None
-        assigned_project = assigned_spec.get("project") if assigned_spec is not None else None
-
         effective_model = (
             model
             or (str(base_cfg["model"]) if isinstance(base_cfg.get("model"), str) else None)
             or (str(base_cfg["model_id"]) if isinstance(base_cfg.get("model_id"), str) else None)
-            or assigned_model
-            or resolve_default_model_spec_from_env()
-        )
-        effective_api_key_id = (
-            api_key_id
-            or (str(base_cfg["api_key_id"]) if isinstance(base_cfg.get("api_key_id"), str) else None)
-            or assigned_key_id
-        )
-        effective_project = (
-            project
-            or (str(base_cfg["project"]) if isinstance(base_cfg.get("project"), str) else None)
-            or assigned_project
         )
 
         agent_json_dict: ConfigDict = {
             **base_cfg,
             "name": safe_name,
             "description": effective_desc,
-            "model": effective_model,
             "instructions": effective_instructions,
             "system_prompt": effective_instructions,
             "engine": str(base_cfg.get("engine") or "harness"),
             "skills": skills if "skills" not in base_cfg or skills is not True else base_cfg["skills"],
         }
-        if effective_api_key_id:
-            agent_json_dict["api_key_id"] = effective_api_key_id
-        if effective_project:
-            agent_json_dict["project"] = effective_project
+        if effective_model is not None:
+            agent_json_dict["model"] = effective_model
         if tools is not None:
             agent_json_dict["tools"] = list(tools)
-        if gemini_tools is not None:
-            agent_json_dict["gemini_tools"] = [
-                item.model_dump() if isinstance(item, BaseModel) else item
-                for item in gemini_tools
-            ]
-        if xai_tools is not None:
-            agent_json_dict["xai_tools"] = list(xai_tools)
         if mcp_server_url:
             existing_mcp = agent_json_dict.get("mcpServers")
             mcp_map: ConfigDict = dict(existing_mcp) if is_config_mapping(existing_mcp) else {}
@@ -1850,16 +1630,16 @@ def deploy_agent(
 __all__ = [
     "ConfigDict",
     "ConfigMapping",
-    "GeminiToolSpec",
     "ModelFactory",
     "agent_from_config",
     "build_agent_from_config",
     "build_subagent_tool_from_config",
     "clear_agent_configs",
-    "coerce_gemini_tools",
     "config_to_preset",
     "deploy_agent",
     "get_agent_config",
+    "get_factory_tool",
+    "get_factory_tools",
     "inject_agent",
     "is_config_mapping",
     "is_object_sequence",

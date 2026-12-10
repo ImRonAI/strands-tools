@@ -49,3 +49,68 @@ def test_channel_toggles_bypass_or_gate() -> None:
     # Monetary spend always requires approval regardless of channel setting
     assert gate.is_channel_gated("payments", {"channels": {"payments": "auto"}}) is True
 
+
+@pytest.mark.asyncio
+async def test_approval_gate_enforced_inside_domain_codemode(tmp_path: object) -> None:
+    """Money-costing tools executed inside a domain CodeMode server must hit ApprovalGate."""
+    from pathlib import Path
+
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    from strands_server.operations import OperationsComposition
+
+    composition = OperationsComposition(inventory_db_path=Path(str(tmp_path)) / "gate.db")
+    fin_sub = composition.get_sub_server("fin")
+
+    @fin_sub.tool(name="stripe_charge_probe")
+    def stripe_charge_probe(amount: int) -> str:
+        return f"charged {amount}"
+
+    _ = stripe_charge_probe
+    fin_cm = composition.get_domain_codemode_server("fin")
+
+    async with Client(fin_cm) as client:
+        with pytest.raises(ToolError, match="APPROVAL_REQUIRED"):
+            await client.call_tool(
+                "execute",
+                {"code": "return await call_tool('stripe_charge_probe', {'amount': 50})"},
+            )
+
+
+@pytest.mark.asyncio
+async def test_domain_codemode_discovery_strictly_scoped_to_domain(tmp_path: object) -> None:
+    """Each domain orchestrator's CodeMode server can only discover and call its own domain's tools."""
+    from pathlib import Path
+
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    from strands_server.operations import OperationsComposition
+
+    composition = OperationsComposition(inventory_db_path=Path(str(tmp_path)) / "scope.db")
+    gov_cm = composition.get_domain_codemode_server("gov")
+    fin_cm = composition.get_domain_codemode_server("fin")
+
+    async with Client(gov_cm) as gov_client:
+        gov_search = await gov_client.call_tool("search", {"query": "version_fixture"})
+        assert "version_fixture" in str(gov_search.content)
+
+    async with Client(fin_cm) as fin_client:
+        fin_search = await fin_client.call_tool("search", {"query": "version_fixture"})
+        assert "version_fixture" not in str(fin_search.content)
+        with pytest.raises(ToolError, match="Unknown tool: version_fixture"):
+            await fin_client.call_tool(
+                "execute",
+                {"code": "return await call_tool('version_fixture', {'action': 'list'})"},
+            )
+
+
+def test_server_instructions_match_model_visible_surface() -> None:
+    """Root SERVER_INSTRUCTIONS must guide the main agent to `prompt_MoO`, not hidden meta tools."""
+    from strands_server.server import SERVER_INSTRUCTIONS
+
+    assert "prompt_MoO" in SERVER_INSTRUCTIONS
+    assert "Progressive Tool Discovery & Execution (CodeMode)" not in SERVER_INSTRUCTIONS
+
+

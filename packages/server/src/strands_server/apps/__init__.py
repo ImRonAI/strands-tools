@@ -9,7 +9,6 @@ from fastmcp.apps.app import FastMCPApp
 
 from strands_server.apps import (
     agent_tools,
-    api_keys,
     ccxt,
     docs,
     ecosystem,
@@ -40,7 +39,6 @@ ALL_APPS: tuple[FastMCPApp, ...] = (
     ccxt.app,
     inspect_app.app,
     ecosystem.app,
-    api_keys.app,
 )
 
 __all__ = ["ALL_APPS"]

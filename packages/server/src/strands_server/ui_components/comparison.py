@@ -81,27 +81,35 @@ def _source_url_for(index_1_based: int | None, sources: Sequence[Source]) -> str
     return sources[index_1_based - 1].url
 
 
-async def build_comparison_result(
-    places: Sequence[Place],
-    fields: Sequence[ComparisonField],
+async def show_comparison(
+    places: list[Place],
+    fields: list[ComparisonField],
     title: str = "Side-by-Side Comparison",
-    sources: Sequence[Source] = (),
-    user_priorities: Sequence[str] = (),
-    suggested_fields: Sequence[SuggestedField] = (),
+    sources: list[Source] | None = None,
+    user_priorities: list[str] | None = None,
+    suggested_fields: list[SuggestedField] | None = None,
     verdict: str | None = None,
 ) -> ToolResult:
-    """Build the Level-1 side-by-side comparison PrefabApp and ToolResult."""
+    """Render Level 1 of the comparison flow: a side-by-side comparison table across shortlisted places.
+
+    Highlights the best option(s) per row (`.sx-best`), links `[n]` source citations,
+    presents selectable `suggested_fields` chips with an 'Add & refresh' button,
+    and provides a 'Go deeper → Comparison Profiles' button to escalate to Level 2.
+    """
+    resolved_sources: Sequence[Source] = sources or ()
+    resolved_priorities: Sequence[str] = user_priorities or ()
+    resolved_suggested: Sequence[SuggestedField] = suggested_fields or ()
     photos = await inline_photos(places)
-    suggest_state: dict[str, bool] = {sf.key: False for sf in suggested_fields}
+    suggest_state: dict[str, bool] = {sf.key: False for sf in resolved_suggested}
 
     with Column(gap=4, css_class="sx-shell") as view:
         with Column(gap=1, css_class="sx-header"):
             Text("LEVEL 1 · SIDE-BY-SIDE COMPARISON", css_class="sx-eyebrow")
             Heading(title, level=2, css_class="sx-title")
-            if user_priorities:
+            if resolved_priorities:
                 with Row(gap=1, align="center"):
                     Muted("Priorities:")
-                    for prio in user_priorities:
+                    for prio in resolved_priorities:
                         Badge(prio, variant="secondary")
 
         if verdict:
@@ -160,7 +168,7 @@ async def build_comparison_result(
                                                 Text(cell.value, bold=is_best)
                                                 if is_best:
                                                     Badge("Best", variant="success")
-                                                src_url = _source_url_for(cell.source, sources)
+                                                src_url = _source_url_for(cell.source, resolved_sources)
                                                 if src_url and cell.source is not None:
                                                     Button(
                                                         f"[{cell.source}]",
@@ -178,7 +186,7 @@ async def build_comparison_result(
                             with TableCell():
                                 render_place_action_footer(p)
 
-        if suggested_fields:
+        if resolved_suggested:
             with Card(css_class="sx-card"):
                 with CardHeader():
                     CardTitle("Add More Comparison Fields")
@@ -188,7 +196,7 @@ async def build_comparison_result(
                             "Select any additional criteria below and click 'Add & refresh' so the agent researches and adds them to this table."
                         )
                         with Row(gap=2, css_class="sx-highlights"):
-                            for sf in suggested_fields:
+                            for sf in resolved_suggested:
                                 chip_rx = Rx(f"suggest.{sf.key}")
                                 Button(
                                     str(chip_rx.then(f"✓ {sf.label}", f"+ {sf.label}")),
@@ -203,7 +211,7 @@ async def build_comparison_result(
                                 variant="secondary",
                                 size="sm",
                                 on_click=SendMessage(
-                                    add_fields_message_rx(places, suggested_fields)
+                                    add_fields_message_rx(places, resolved_suggested)
                                 ),
                             )
 
@@ -221,10 +229,10 @@ async def build_comparison_result(
                         variant="default",
                         size="sm",
                         css_class="sx-cta",
-                        on_click=SendMessage(deeper_message(places, user_priorities)),
+                        on_click=SendMessage(deeper_message(places, resolved_priorities)),
                     )
 
-        _render_sources_footer(sources)
+        _render_sources_footer(resolved_sources)
 
     place_names = ", ".join(p.name for p in places)
     summary = (
@@ -371,13 +379,21 @@ def _render_single_profile_card(
             render_place_action_footer(place)
 
 
-async def build_comparison_profiles_result(
-    profiles: Sequence[ComparisonProfile],
+async def show_comparison_profiles(
+    profiles: list[ComparisonProfile],
     title: str = "Comparison Profiles",
-    sources: Sequence[Source] = (),
-    user_priorities: Sequence[str] = (),
+    sources: list[Source] | None = None,
+    user_priorities: list[str] | None = None,
 ) -> ToolResult:
-    """Build the Level-2/Level-3 Comparison Profiles PrefabApp and ToolResult."""
+    """Render Level 2 and Level 3 of the comparison flow: rich side-by-side Comparison Profiles.
+
+    Each profile displays a 0–100 fit-score Ring and rationale, executive summary,
+    strengths, watch-outs, key facts, expandable deep-dive topic sections, and
+    Level-3 'Dig deeper' buttons on every section and profile so the user can
+    request targeted follow-up research that re-renders this component with new sections.
+    """
+    resolved_sources: Sequence[Source] = sources or ()
+    resolved_priorities: Sequence[str] = user_priorities or ()
     places = [prof.place for prof in profiles]
     photos: Mapping[str, str] = await inline_photos(places)
 
@@ -385,10 +401,10 @@ async def build_comparison_profiles_result(
         with Column(gap=1, css_class="sx-header"):
             Text("LEVEL 2 / 3 · DEEP COMPARISON PROFILES", css_class="sx-eyebrow")
             Heading(title, level=2, css_class="sx-title")
-            if user_priorities:
+            if resolved_priorities:
                 with Row(gap=1, align="center"):
                     Muted("Priorities:")
-                    for prio in user_priorities:
+                    for prio in resolved_priorities:
                         Badge(prio, variant="secondary")
 
         if not profiles:
@@ -405,7 +421,7 @@ async def build_comparison_profiles_result(
                     _render_single_profile_card(
                         prof,
                         photos.get(prof.place.id),
-                        sources,
+                        resolved_sources,
                     )
         else:
             with Tabs():
@@ -414,10 +430,10 @@ async def build_comparison_profiles_result(
                         _render_single_profile_card(
                             prof,
                             photos.get(prof.place.id),
-                            sources,
+                            resolved_sources,
                         )
 
-        _render_sources_footer(sources)
+        _render_sources_footer(resolved_sources)
 
     summary_parts = [
         f"{prof.place.name}"

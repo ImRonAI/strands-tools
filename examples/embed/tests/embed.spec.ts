@@ -4,12 +4,12 @@ import { expect, test, type Page } from "@playwright/test";
  * Embed example e2e.
  *
  * Given the customer page served on :8090 (its own origin), the official
- * sandbox proxy served by `packages/app` on :8081, and the real Oubliai
+ * sandbox proxy served by `packages/app` on :8081, and the real Strands
  * fixture server behind the CORS shim,
  * When the page connects with the user's own URL + bearer token and opens the
- * `numbers` workspace,
+ * `google` workspace,
  * Then the official sandbox iframe mounts, the AppBridge handshake completes,
- * the inner view shows the fixture's own number, the sandbox response carries a
+ * the inner view shows the workspace's own heading, the sandbox response carries a
  * CSP header, no console errors occur, and closing / page hide run the
  * documented bridge teardown.
  */
@@ -21,7 +21,7 @@ const FIXTURE_TOKEN = "e2e-token";
 import type { EmbedDebugState } from "../src/embed.js";
 
 function mcpUrlFromHarness(): string {
-  const url = process.env.OUBLIAI_EMBED_MCP_URL;
+  const url = process.env["OUBLIAI_EMBED_MCP_URL"];
   if (!url) {
     throw new Error("global-setup did not export OUBLIAI_EMBED_MCP_URL");
   }
@@ -42,7 +42,7 @@ function escapeRegExp(value: string): string {
 
 test.describe.configure({ mode: "serial" });
 
-test("customer page embeds the numbers workspace in the official sandbox", async ({
+test("customer page embeds the google workspace in the official sandbox", async ({
   page,
 }) => {
   const consoleErrors: string[] = [];
@@ -71,11 +71,11 @@ test("customer page embeds the numbers workspace in the official sandbox", async
     })
     .toBe("connected");
 
-  // When: the `numbers` workspace is opened.
+  // When: the `google` workspace is opened.
   const workspaceSelect = page.locator("#workspace-select");
   await expect(workspaceSelect).toBeEnabled();
   await expect(workspaceSelect.locator("option")).toHaveCount(14);
-  await workspaceSelect.selectOption("numbers");
+  await workspaceSelect.selectOption("google");
   await page.locator("#open-workspace").click();
 
   // Then: the official sandbox proxy iframe is mounted on the sandbox origin
@@ -100,11 +100,14 @@ test("customer page embeds the numbers workspace in the official sandbox", async
     .toBe(true);
   expect((await embedState(page))?.state).toBe("rendered");
 
-  // Then: the inner view rendered the real `$prefab` workspace payload — a
-  // value from the fixture's own Telnyx response, not a blank document.
+  // Then: the inner view rendered the real `$prefab` workspace payload — the
+  // heading the server's `google_workspace` tool result carries
+  // (`packages/server/src/strands_server/apps/google.py`), not a blank document.
   const viewFrame = page.frameLocator("iframe#app-frame").frameLocator("iframe");
-  const fixtureNumber = viewFrame.getByText("+15555550100");
-  await expect(fixtureNumber).toBeVisible({ timeout: 30_000 });
+  const workspaceHeading = viewFrame.getByText(
+    "Strands Google Workspace (Discovery, OAuth, Gmail, Calendar, Drive)",
+  );
+  await expect(workspaceHeading).toBeVisible({ timeout: 30_000 });
 
   // When: the integrator toggles its theme, the documented host-context
   // notification reaches the view without errors and the data stays visible.
@@ -112,13 +115,13 @@ test("customer page embeds the numbers workspace in the official sandbox", async
   await expect
     .poll(async () => (await embedState(page))?.theme)
     .toBe("dark");
-  await expect(fixtureNumber).toBeVisible();
+  await expect(workspaceHeading).toBeVisible();
 
   await page.screenshot({
-    path: "test-results/embed-numbers.png",
+    path: "test-results/embed-google.png",
     fullPage: true,
   });
-  await sandboxFrame.screenshot({ path: "test-results/embed-numbers-view.png" });
+  await sandboxFrame.screenshot({ path: "test-results/embed-google-view.png" });
 
   // Then: the sandbox origin enforces a script-src CSP via HTTP header.
   const sandboxResponse = await page.request.get(SANDBOX_HTML);

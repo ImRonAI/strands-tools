@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from pathlib import Path
 
 from fastmcp.apps.config import AppConfig, ResourceCSP, ResourcePermissions
@@ -50,12 +49,30 @@ def serialize_place_for_map(
     return payload
 
 
-async def build_places_map_result(
-    places: Sequence[Place],
+def places_map_view() -> str:
+    """Return the custom HTML map view with `HOUSE_CSS` injected."""
+    return MAP_HTML
+
+
+async def show_places_map(
+    places: list[Place],
     title: str = "Map",
     subtitle: str | None = None,
 ) -> ToolResult:
-    """Build the structured payload and text summary for `show_places_map`."""
+    """Render businesses, healthcare providers, or facilities on an interactive MapLibre + OpenFreeMap vector map.
+
+    Features numbered pins, rich hover/tap popup cards with working host actions
+    (Directions, Call, Website, Copy address, Shortlist toggle, and Book / Ask agent),
+    a synchronized side list, and a sticky 'Compare (n)' shortlist tray.
+
+    IMPORTANT:
+    - Each place requires `latitude` and `longitude` to appear as a pin on the map.
+      If you only have a ZIP code or street address, web-search the ZIP code or address
+      for coordinates before calling this tool. Places without coordinates are still
+      shown in the side list with a 'No pin' indicator.
+    - Do NOT pass Google Places API results to this tool (Google Maps Platform terms
+      prohibit displaying Google Places content on non-Google maps).
+    """
     photos = await inline_photos(places)
     serialized: list[dict[str, object]] = []
     pin_counter = 0

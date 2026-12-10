@@ -8,8 +8,8 @@ import {
 } from "../../src/mcp/resources.js";
 
 test("renderer resource preserves URI MIME HTML and CSP metadata", async () => {
-  const url = process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl");
-  const token = process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken");
+  const url = process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl");
+  const token = process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken");
   const client = await createOubliaiMcpClient({ url, token });
 
   try {
@@ -32,8 +32,8 @@ test("renderer resource preserves URI MIME HTML and CSP metadata", async () => {
 });
 
 test("renderer resource failures retain the requested URI", async () => {
-  const url = process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl");
-  const token = process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken");
+  const url = process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl");
+  const token = process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken");
   const client = await createOubliaiMcpClient({ url, token });
   await client.close();
 

@@ -532,13 +532,18 @@ def _render_weather_error(title: str, message: str) -> ToolResult:
     )
 
 
-async def build_weather_result(
+async def show_weather(
     location: str | None = None,
     latitude: float | None = None,
     longitude: float | None = None,
     units: Literal["imperial", "metric"] = "imperial",
 ) -> ToolResult:
-    """Resolve coordinates (via Google Geocoding when `location` is given) and fetch live Google Weather."""
+    """Render current weather conditions, key metrics, a 24-hour temperature/precipitation chart, and a 7-day forecast.
+
+    Powered server-side by the Google Weather API and Google Geocoding API.
+    Pass either `location` (city, address, or ZIP code) OR `latitude` and `longitude`.
+    Defaults to `units="imperial"` (°F and mph).
+    """
     api_key = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
     if not api_key:
         return _render_weather_error(
@@ -570,10 +575,12 @@ async def build_weather_result(
 
             if not _is_mapping(geo_json) or geo_json.get("status") != "OK":
                 status_str = str(geo_json.get("status", "UNKNOWN")) if _is_mapping(geo_json) else "INVALID"
-                return _render_weather_error(
-                    f"Could not resolve '{resolved_label}'",
-                    f"Google Geocoding returned status {status_str}.",
-                )
+                geo_detail = f"Google Geocoding returned status {status_str}."
+                # Google explains a non-OK status in `error_message` (for example a closed billing account).
+                geo_reason = geo_json.get("error_message") if _is_mapping(geo_json) else None
+                if isinstance(geo_reason, str) and geo_reason:
+                    geo_detail = f"{geo_detail} {geo_reason}"
+                return _render_weather_error(f"Could not resolve '{resolved_label}'", geo_detail)
 
             results = geo_json.get("results")
             if not _is_seq(results) or not results or not _is_mapping(results[0]):
@@ -624,10 +631,13 @@ async def build_weather_result(
             return _render_weather_error("Weather API request failed", str(exc))
 
         if cur_resp.status_code != 200 or not _is_mapping(cur_json):
-            return _render_weather_error(
-                "Weather lookup failed",
-                f"Google Weather API returned HTTP {cur_resp.status_code}.",
-            )
+            weather_detail = f"Google Weather API returned HTTP {cur_resp.status_code}."
+            # Google explains a failed call in `error.message` (for example a missing permission).
+            weather_error = cur_json.get("error") if _is_mapping(cur_json) else None
+            weather_reason = weather_error.get("message") if _is_mapping(weather_error) else None
+            if isinstance(weather_reason, str) and weather_reason:
+                weather_detail = f"{weather_detail} {weather_reason}"
+            return _render_weather_error("Weather lookup failed", weather_detail)
 
         hours_map: Mapping[str, object] = hrs_json if _is_mapping(hrs_json) else {}
         days_map: Mapping[str, object] = days_json if _is_mapping(days_json) else {}

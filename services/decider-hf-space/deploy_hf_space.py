@@ -5,8 +5,8 @@ Usage:
     HF_TOKEN=hf_... .venv/bin/python services/decider-hf-space/deploy_hf_space.py [space_name]
 
 Creates `<username>/<space_name>` on Hugging Face Spaces (`sdk="docker"`, `cpu-basic` 16GB free tier),
-uploads `Dockerfile`, `server.py`, `entrypoint.sh`, and `README.md`, and prints/writes the live
-`.hf.space` URL (`STRANDS_DECIDER_URL`) into `.env`.
+uploads `Dockerfile` and `README.md`, removes the old gateway files (`server.py`, `entrypoint.sh`)
+from the Space, and prints the live `.hf.space` URL (`STRANDS_DECIDER_URL`).
 """
 
 from __future__ import annotations
@@ -73,7 +73,8 @@ def main() -> int:
         repo_type="space",
         token=token,
         ignore_patterns=["deploy_hf_space.py", "__pycache__", "*.pyc"],
-        commit_message="Deploy Strands Decider System-1 HTTP Server",
+        delete_patterns=["server.py", "entrypoint.sh"],
+        commit_message="Run the upstream strands-decider server as documented",
     )
 
     owner, name = repo_id.split("/", 1)

@@ -24,7 +24,7 @@ from mcp.types import Tool
 DEFAULT_REA_DIR = Path(__file__).resolve().parents[4] / "src" / "mcp" / "rea"
 
 
-def rea_transport(rea_dir: str | Path | None = None) -> StdioTransport:
+def rea_transport(rea_dir: str | Path | None = None, *, keep_alive: bool | None = None) -> StdioTransport:
     """Build a `StdioTransport` for the local `morluto/rea` MCP server (`io.github.morluto/rea`)."""
     root = Path(rea_dir) if rea_dir is not None else DEFAULT_REA_DIR
     script = root / "scripts" / "rea.mjs"
@@ -34,6 +34,7 @@ def rea_transport(rea_dir: str | Path | None = None) -> StdioTransport:
         command="node",
         args=[str(script), "mcp"],
         cwd=str(root),
+        keep_alive=keep_alive,
         log_file=Path(os.devnull),
     )
 
@@ -50,10 +51,9 @@ def create_rea_proxy(
 ) -> FastMCP:
     """Create a FastMCP proxy server (`fastmcp.server.create_proxy`) over the REA MCP server."""
     if target is None or isinstance(target, (str, Path)):
-        proxy_client = cast(Client[ClientTransport], create_rea_client(target))
-        return create_proxy(proxy_client, name=name)
+        return create_proxy(rea_transport(target, keep_alive=False), name=name, mode="auto")
     if isinstance(target, StdioTransport):
-        return create_proxy(target, name=name)
+        return create_proxy(target, name=name, mode="auto")
     return create_proxy(cast(Client[ClientTransport], target), name=name)
 
 

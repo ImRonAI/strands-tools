@@ -132,5 +132,11 @@ export async function readUiResource(
     | undefined;
   const uiMeta = contentMeta ?? readUiMeta(listingResource?._meta);
 
-  return { html, csp: uiMeta?.csp, permissions: uiMeta?.permissions };
+  return {
+    html,
+    ...(uiMeta?.csp !== undefined ? { csp: uiMeta.csp } : {}),
+    ...(uiMeta?.permissions !== undefined
+      ? { permissions: uiMeta.permissions }
+      : {}),
+  };
 }

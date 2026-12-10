@@ -14,7 +14,10 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 import logging
+import os
 from pathlib import Path
+import sys
+import uuid
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from a2a.client import ClientConfig
@@ -25,25 +28,25 @@ from pydantic import BaseModel, Field
 from strands import Agent
 from strands.agent.a2a_agent import A2AAgent
 from strands.agent.agent_result import AgentResult
-from strands.multiagent import Swarm
+from strands.models.litellm import LiteLLMModel
+from strands.models.model import Model
+from strands.models.openai import OpenAIModel
 from strands.multiagent.a2a import A2AServer
-from strands.multiagent.graph import GraphBuilder
+from strands.vended_plugins.skills import Skill
+from strands_harness import create_harness
 from strands_tools.a2a_client import A2AClientToolProvider
 
-from strands_graph_tool.agent_factory import (
-    build_agent_from_config,
-    get_factory_tool,
-    register_agent_config,
-    resolve_agent_tools,
-)
-from strands_graph_tool.graph import StubModel, get_model_factories
+from strands_graph_tool.agent_factory import register_agent_config
+from strands_graph_tool.formation import Formation, stream_formation
+from strands_graph_tool.graph import registered_skills
 from strands_server.catalog_loader import (
+    CODEMODE_SUBAGENT_INSTRUCTIONS,
     SAMPLE_SKILLS_DIR,
     SKILLS_DIR,
+    get_codemode_meta_tools_for_server,
     load_all_strands_tools,
 )
 from strands_server.domain_registry import (
-    UNIVERSAL_ORCHESTRATOR_TOOLS,
     DomainName,
     get_domain_mcp_servers,
     get_domain_openapi_specs,
@@ -87,33 +90,38 @@ def _extract_tool_result_text(res: object) -> str:
     return str(res)
 
 
+def build_domain_meta_instructions(domain: DomainName) -> str:
+    """Return the mandatory CodeMode meta-tool protocol shared by a domain orchestrator and all its subagents."""
+    return (
+        f"## `{domain}` Domain CodeMode Meta-Tool Protocol\n"
+        f"1. **Meta Tools**: You are equipped with `{domain}_get_tags`, `{domain}_search`, "
+        f"`{domain}_get_schema`, and `{domain}_execute`.\n"
+        f"2. **Always Inspect Schemas First**: Discover tools with `{domain}_get_tags` or `{domain}_search`, "
+        f"and ALWAYS call `{domain}_get_schema(tools=[...], detail=\"detailed\")` before calling "
+        f"`{domain}_execute` on any unfamiliar tool (never pass `detail=\"brief\"`, which omits parameter schemas).\n"
+        f"3. **Monty Sandbox Execution**: `{domain}_execute` runs async Python in a restricted Monty sandbox "
+        f"where ONLY `await call_tool(\"<tool_name>\", {{...}})` (always two arguments: unprefixed tool name "
+        f"and parameter dict — pass `{{}}` for zero-arg tools) exists. Standard library shell/network/OS modules "
+        f"(`subprocess`, `urllib`, `os`, `importlib`) do NOT exist inside `{domain}_execute`.\n"
+        f"4. **Agent Skills (`use_skill`)**: When executing an Agent Skill whose `SKILL.md` uses `scripts/` or "
+        f"`references/`, invoke `use_skill` via `{domain}_execute` (`await call_tool(\"use_skill\", "
+        f"{{\"skill_name\": \"...\", \"request\": \"...\"}})`), which runs an isolated Strands skill sub-agent "
+        f"equipped with `run_skill_script` and `query_skill_references` (do not ask a `subagent` to run `uv` or `curl`).\n"
+        f"5. **Subagent Delegation**: Every `subagent`, `use_skill`, `use_agent`, `graph` node, `swarm` member, "
+        f"and `workflow` task automatically inherits the parent LLM model and `{domain}` CodeMode meta tools. "
+        f"When calling `subagent`, leave `tools` and `mcp_servers` unset so the child inherits everything, and "
+        f"include recommended tool names plus the `{domain}_get_schema(..., detail=\"detailed\")` rule in `task` "
+        f"or `instructions` (because `subagent` starts from a blank conversation by default)."
+    )
+
+
 class DomainAgentSpec(BaseModel):
     """Specification for synthesizing a focused domain sub-agent."""
 
     name: str = Field(..., description="Unique name of the domain agent")
     description: str = Field(..., description="Role and specialization description")
     system_prompt: str = Field(..., description="Instructions and domain guardrails")
-    assigned_tools: list[str] = Field(default_factory=list, description="Names of tools permitted")
     assigned_skills: list[str] = Field(default_factory=list, description="Names of skills available")
-    model: str = Field(default="stub", description="Model configuration string")
-
-
-class FormationNode(BaseModel):
-    node_id: str
-    agent_name: str
-    task_prompt: str
-    dependencies: list[str] = Field(default_factory=list)
-
-
-class DomainFormationSpec(BaseModel):
-    """Specification for assembling a domain multi-agent DAG or swarm."""
-
-    name: str = Field(..., description="Formation name")
-    topology: Literal["pipeline", "parallel_fanout", "hierarchical_swarm", "dag"] = Field(
-        default="pipeline",
-        description="Topology structure",
-    )
-    nodes: list[FormationNode] = Field(default_factory=list[FormationNode])
 
 
 class DomainOrchestrationResult(BaseModel):
@@ -136,7 +144,8 @@ class DomainOrchestrator:
         peer_endpoints: dict[DomainName, str] | None = None,
         composition: OperationsComposition | None = None,
         peer_orchestrators: dict[DomainName, DomainOrchestrator] | None = None,
-        default_model: str = "stub",
+        default_model: str | None = None,
+        model_factory: Callable[[], Model] | None = None,
     ) -> None:
         self.domain: Final[DomainName] = domain
         self.composition: OperationsComposition | None = composition
@@ -146,7 +155,11 @@ class DomainOrchestrator:
         )
         self.peer_endpoints: Final[dict[DomainName, str]] = peer_endpoints or {}
         self.peer_orchestrators: dict[DomainName, DomainOrchestrator] = peer_orchestrators or {}
-        self.default_model: str = default_model
+        self.default_model: str | None = default_model
+        # The model the orchestrator runs on. Each call returns a fresh instance.
+        self.model_factory: Callable[[], Model] | None = model_factory or (
+            composition.model_factory if composition is not None else None
+        )
 
         # 1. Inspect domain assets from programmatic registry
         self.assigned_tools: Final[frozenset[str]] = get_domain_tools(domain)
@@ -197,7 +210,7 @@ class DomainOrchestrator:
     async def get_tool_schemas(
         self,
         tools: Sequence[str],
-        detail: Literal["brief", "detailed"] = "brief",
+        detail: Literal["brief", "detailed"] = "detailed",
     ) -> str:
         """Call native FastMCP CodeMode `get_schema` on this domain's namespace server."""
         cm_server = self.get_codemode_server()
@@ -248,11 +261,7 @@ class DomainOrchestrator:
         """Return or construct the dedicated Pattern #3 `use_skill` tool for this domain."""
         if self._use_skill_callable is not None:
             return self._use_skill_callable
-        if (
-            self.default_model != "stub"
-            and self.composition is not None
-            and self.domain in self.composition.domain_use_skill_tools
-        ):
+        if self.composition is not None and self.domain in self.composition.domain_use_skill_tools:
             self._use_skill_callable = self.composition.domain_use_skill_tools[self.domain]
             return self._use_skill_callable
 
@@ -262,10 +271,17 @@ class DomainOrchestrator:
             skills_map[s] for s in sorted(self.assigned_skills) if s in skills_map
         ]
         primary_dir = SKILLS_DIR if SKILLS_DIR.exists() else SAMPLE_SKILLS_DIR
-        base_model = StubModel(f"{self.domain}_skill") if self.default_model == "stub" else None
         self._use_skill_callable = cast(
             Callable[..., Any],
-            create_skill_agent_tool(domain_skills, primary_dir, base_agent_model=base_model),
+            create_skill_agent_tool(
+                domain_skills,
+                primary_dir,
+                base_agent_model=self.model_factory() if self.model_factory is not None else None,
+                additional_tools_provider=lambda: get_codemode_meta_tools_for_server(
+                    self.get_codemode_server()
+                ),
+                include_skill_allowed_tools=False,
+            ),
         )
         return self._use_skill_callable
 
@@ -273,8 +289,6 @@ class DomainOrchestrator:
         self,
         skill_name: str,
         request: str,
-        additional_tools: Sequence[str] | None = None,
-        model: str | None = None,
     ) -> dict[str, Any]:
         """Execute a domain skill in an isolated Pattern #3 sub-agent via `create_skill_agent_tool`."""
         if skill_name not in self.assigned_skills:
@@ -285,47 +299,33 @@ class DomainOrchestrator:
                 len(self.assigned_skills),
             )
 
-        # Restrict requested tools strictly to this domain's assigned tools
-        allowed_tools = set(self.assigned_tools)
-        requested_tools = list(additional_tools or [])
-        valid_tools = [t for t in requested_tools if t in allowed_tools]
-
         use_skill_fn = self._get_domain_use_skill_tool()
-        effective_model = model or self.default_model
-
-        subagent_tools: list[str] = list(valid_tools)
+        subagent_tools: list[str] = []
         final_output = ""
 
-        try:
-            stream_obj = use_skill_fn(
-                skill_name=skill_name,
-                request=request,
-                assigned_tools=valid_tools if valid_tools else None,
-                model=effective_model,
-            )
-            if hasattr(stream_obj, "__aiter__"):
-                async for ev in cast(AsyncIterable[object], stream_obj):
-                    if isinstance(ev, Mapping):
-                        ev_map = cast(Mapping[str, object], ev)
-                        raw_assigned = ev_map.get("assigned_tools")
-                        if isinstance(raw_assigned, Sequence) and not isinstance(raw_assigned, (str, bytes)):
-                            for t_item in cast(Sequence[object], raw_assigned):
-                                t_str = str(t_item)
-                                if t_str not in subagent_tools:
-                                    subagent_tools.append(t_str)
-                    elif isinstance(ev, str):
-                        final_output = ev
-        except Exception as exc:
-            logger.warning("Pattern #3 skill execution fallback for '%s': %s", skill_name, exc)
-            final_output = f"Executed skill '{skill_name}' within domain '{self.domain}' sandbox: {request[:100]}"
+        stream_obj = use_skill_fn(
+            skill_name=skill_name,
+            request=request,
+        )
+        if hasattr(stream_obj, "__aiter__"):
+            async for ev in cast(AsyncIterable[object], stream_obj):
+                if isinstance(ev, Mapping):
+                    ev_map = cast(Mapping[str, object], ev)
+                    raw_assigned = ev_map.get("assigned_tools")
+                    if isinstance(raw_assigned, Sequence) and not isinstance(raw_assigned, (str, bytes)):
+                        for t_item in cast(Sequence[object], raw_assigned):
+                            t_str = str(t_item)
+                            if t_str not in subagent_tools:
+                                subagent_tools.append(t_str)
+                elif isinstance(ev, str):
+                    final_output = ev
 
         return {
             "skill_name": skill_name,
             "domain": self.domain,
             "status": "EXECUTED",
-            "assigned_tools": valid_tools,
             "subagent_effective_tools": subagent_tools,
-            "result": final_output or f"Executed skill '{skill_name}' in domain '{self.domain}'.",
+            "result": final_output,
         }
 
     async def read_skill_resource(self, skill_name: str, resource_path: str = "SKILL.md") -> str:
@@ -350,97 +350,117 @@ class DomainOrchestrator:
     # -------------------------------------------------------------------------
     # Pillar 4: Native Meta Substrate (Agent & Formation Genesis)
     # -------------------------------------------------------------------------
-    def build_orchestrator_agent(
-        self,
-        context_id: str = "default",
-        model: str | None = None,
-    ) -> Agent:
-        """Build a fresh per-context Strands `Agent` for this Domain Orchestrator (used as `A2AServer` `agent_factory`)."""
+    def build_orchestrator_agent(self, context_id: str = "default", assignment: str | None = None) -> Agent:
+        """Build this domain's orchestrator: a native `create_harness()` agent (the `A2AServer` `agent_factory`).
+
+        The agent's tools are the domain's own meta tools (`get_tags`, `search`, `get_schema`,
+        `execute`), served by the domain's MCP server space over stdio through the harness's
+        `mcp_servers` option, plus the harness's `subagent` tool for its team.
+
+        `assignment` is the engineered prompt the Prompt Agent wrote for this orchestrator for one
+        `prompt_MoO` run. It is added to the orchestrator's instructions for that run.
+        """
         _ = context_id
-        load_all_strands_tools()
-        effective_model_name = model or self.default_model
-        factories = get_model_factories()
-        if effective_model_name == "stub":
-            resolved_model: object = StubModel(f"{self.domain}_orchestrator")
-        elif effective_model_name in factories:
-            resolved_model = factories[effective_model_name]()
-        else:
-            resolved_model = StubModel(f"{self.domain}_orchestrator")
-
-        # Resolve all assigned domain tools + domain Pattern #3 use_skill + A2AClientToolProvider tools
-        resolved_domain_tools: list[object] = []
-        seen_tool_names: set[str] = {"use_skill"}
-        for t_name in sorted(self.assigned_tools):
-            if t_name in seen_tool_names:
-                continue
-            raw_tool = get_factory_tool(t_name)
-            if raw_tool is not None and hasattr(raw_tool, "tool_spec"):
-                actual_name = str(getattr(raw_tool, "tool_name", t_name))
-                if actual_name not in seen_tool_names:
-                    seen_tool_names.add(actual_name)
-                    seen_tool_names.add(t_name)
-                    resolved_domain_tools.append(raw_tool)
-            else:
-                try:
-                    for resolved_item in resolve_agent_tools([t_name]):
-                        actual_name = str(getattr(resolved_item, "tool_name", t_name))
-                        if actual_name not in seen_tool_names:
-                            seen_tool_names.add(actual_name)
-                            seen_tool_names.add(t_name)
-                            resolved_domain_tools.append(resolved_item)
-                except Exception:
-                    pass
-
-        domain_use_skill = self._get_domain_use_skill_tool()
-        a2a_provider = self.create_a2a_client_provider()
-        agent_tools: list[object] = [
-            *resolved_domain_tools,
-            domain_use_skill,
-            *a2a_provider.tools,
-        ]
-
-        sample_tools = ", ".join(sorted(self.assigned_tools)[:15])
-        sample_skills = ", ".join(sorted(self.assigned_skills)[:15])
-        sys_prompt = (
-            f"You are the `{self.domain}` Domain Orchestrator in the 14-Domain Mixture of Orchestrators.\n"
-            f"Domain Tools ({len(self.assigned_tools)}): {sample_tools}\n"
-            f"Domain Skills ({len(self.assigned_skills)}): {sample_skills}\n"
-            "Coordinate domain sub-agents, skills (`use_skill`), formations (`graph`, `swarm`, `workflow`), "
-            "and A2A handoffs to peer domain orchestrators."
+        domain_meta_instructions = build_domain_meta_instructions(self.domain)
+        instructions = (
+            f"You are the `{self.domain}` Domain Orchestrator in the 14-Domain Mixture of Orchestrators.\n\n"
+            f"{domain_meta_instructions}"
         )
-        agent_cls = cast(Callable[..., Agent], Agent)
-        agent = agent_cls(
+        if assignment:
+            instructions = f"{instructions}\n\n# Your assignment for this run\n{assignment}"
+        domain_skills: list[str | Path | Skill] = [
+            skill for name, skill in registered_skills().items() if name in self.assigned_skills
+        ]
+        resolved_model = self.model_factory() if self.model_factory is not None else None
+        sub_env = dict(os.environ)
+        repo_root = Path(__file__).resolve().parents[5]
+        extra_py_paths = [
+            str(repo_root / "packages" / "server" / "src"),
+            str(repo_root / "packages" / "client" / "src"),
+            str(repo_root / "src"),
+            str(repo_root / "src" / "tools"),
+        ]
+        existing_py = sub_env.get("PYTHONPATH", "")
+        sub_env["PYTHONPATH"] = os.pathsep.join(
+            [*extra_py_paths, *([existing_py] if existing_py else [])]
+        )
+        sub_env["STRANDS_INVENTORY_DB_PATH"] = str(self.inventory.db_path)
+        if resolved_model is not None:
+            raw_cfg: object = resolved_model.get_config()
+            if isinstance(raw_cfg, Mapping):
+                cfg_map = cast(Mapping[str, object], raw_cfg)
+                raw_model_id = cfg_map.get("model_id")
+                if isinstance(raw_model_id, str) and raw_model_id:
+                    if isinstance(resolved_model, OpenAIModel) and not isinstance(resolved_model, LiteLLMModel):
+                        sub_env["STRANDS_MODEL_ID"] = raw_model_id
+                        sub_env["STRANDS_PROVIDER"] = "openai"
+                        client_args_obj: object = getattr(resolved_model, "client_args", None)
+                        if isinstance(client_args_obj, Mapping):
+                            base_url = cast(Mapping[str, object], client_args_obj).get("base_url")
+                            if isinstance(base_url, str) and base_url:
+                                sub_env["STRANDS_MODEL_API_BASE"] = base_url
+                    else:
+                        cls_name = type(resolved_model).__name__
+                        provider_prefix_by_cls = {
+                            "GeminiModel": "gemini",
+                            "MistralModel": "mistral",
+                            "AnthropicModel": "anthropic",
+                        }
+                        prefix = provider_prefix_by_cls.get(cls_name)
+                        effective_model_id = (
+                            f"{prefix}/{raw_model_id}"
+                            if prefix is not None and "/" not in raw_model_id
+                            else raw_model_id
+                        )
+                        sub_env["STRANDS_MODEL_ID"] = effective_model_id
+                        sub_env.setdefault("STRANDS_PROVIDER", "litellm")
+            if isinstance(resolved_model, LiteLLMModel):
+                client_args: object = getattr(resolved_model, "client_args", None)
+                if isinstance(client_args, Mapping):
+                    api_base = cast(Mapping[str, object], client_args).get("api_base")
+                    if isinstance(api_base, str) and api_base:
+                        sub_env["STRANDS_MODEL_API_BASE"] = api_base
+
+        return create_harness(
+            model=resolved_model,
+            instructions=instructions,
+            mcp_servers={
+                self.domain: {
+                    "command": sys.executable,
+                    "args": ["-m", "strands_server.domain_server", self.domain],
+                    "env": sub_env,
+                    "continue_on_error": False,
+                }
+            },
+            builtin_tools=["subagent"],
+            skills=domain_skills if domain_skills else False,
+            session=False,
+            memory=False,
             name=f"{self.domain}_orchestrator",
             description=(
                 f"Domain Orchestrator for '{self.domain}' "
                 f"({len(self.assigned_tools)} tools, {len(self.assigned_skills)} skills)"
             ),
-            system_prompt=sys_prompt,
-            model=resolved_model,
-            tools=agent_tools if agent_tools else None,
             callback_handler=None,
         )
-        setattr(agent, "_session_manager", None)
-        return agent
 
     def spawn_domain_agent(self, spec: DomainAgentSpec) -> ArtifactRecord:
         """Synthesize, register in Strands AgentFactory, and persist a specialized sub-agent for this domain."""
         load_all_strands_tools()
-        scoped_tools = [t for t in spec.assigned_tools if t in self.assigned_tools]
-        if not scoped_tools:
-            scoped_tools = list(UNIVERSAL_ORCHESTRATOR_TOOLS)
-
         scoped_skills = [s for s in spec.assigned_skills if s in self.assigned_skills]
-        effective_model = "stub" if spec.model in ("inherit", "stub", "") else spec.model
+        base_prompt = spec.system_prompt.strip()
+        effective_prompt = (
+            f"{base_prompt}\n\n{CODEMODE_SUBAGENT_INSTRUCTIONS}"
+            if base_prompt and "## CodeMode Meta-Tool Protocol" not in base_prompt
+            else (base_prompt or CODEMODE_SUBAGENT_INSTRUCTIONS)
+        )
 
         cfg_dict: dict[str, object] = {
             "id": f"{self.domain}_{spec.name.lower().replace(' ', '_')}",
             "name": spec.name,
             "description": spec.description,
-            "system_prompt": spec.system_prompt,
-            "tools": scoped_tools,
+            "system_prompt": effective_prompt,
             "skills": scoped_skills,
-            "model": effective_model,
             "namespace": self.domain,
         }
         try:
@@ -460,100 +480,48 @@ class DomainOrchestrator:
             status="active",
             description=spec.description,
             topology={
-                "system_prompt": spec.system_prompt,
-                "assigned_tools": scoped_tools,
+                "system_prompt": effective_prompt,
                 "assigned_skills": scoped_skills,
-                "model": spec.model,
             },
             input_schema={"type": "object", "properties": {"prompt": {"type": "string"}}},
             output_schema={"type": "object", "properties": {"response": {"type": "string"}}},
         )
         return self.inventory.save_artifact(record)
 
-    def build_domain_formation(self, spec: DomainFormationSpec) -> ArtifactRecord:
-        """Assemble, validate with Strands GraphBuilder/Swarm, and persist a domain multi-agent formation."""
-        artifact_id = f"{self.domain}_formation_{spec.name.lower().replace(' ', '_')}"
+    def build_domain_formation(self, name: str, formation: Formation) -> ArtifactRecord:
+        """Persist a formation for this domain. Promoted to a fixture, it runs as a native Strands Graph."""
+        slug = name.lower().replace(" ", "_")
         record = ArtifactRecord(
-            id=artifact_id,
-            name=spec.name,
+            id=f"{self.domain}_formation_{slug}",
+            name=name,
             version="1.0.0",
             artifact_type="graph",
             target_namespace=self.domain,
-            tool_name=f"{self.domain}_{spec.name.lower().replace(' ', '_')}",
+            tool_name=f"{self.domain}_{slug}",
             author=f"{self.domain}_orchestrator",
             status="active",
-            description=f"Multi-agent formation ({spec.topology}) for domain {self.domain}",
-            topology=spec.model_dump(),
-            input_schema={"type": "object", "properties": {"input": {"type": "string"}}},
-            output_schema={"type": "object", "properties": {"result": {"type": "string"}}},
+            description=f"Multi-agent formation for domain {self.domain}",
+            topology=formation.model_dump(by_alias=True, exclude_none=True),
+            input_schema={"type": "object", "properties": {"task": {"type": "string"}}},
+            output_schema={"type": "object", "properties": {"output": {"type": "string"}}},
         )
         return self.inventory.save_artifact(record)
 
-    async def execute_domain_formation(
-        self,
-        spec: DomainFormationSpec,
-        task: str,
-        model: str | None = None,
-    ) -> dict[str, Any]:
-        """Build and execute a real Strands `Graph` (`GraphBuilder`) or `Swarm` from `DomainFormationSpec`."""
-        effective_model = model or self.default_model
-        node_agents: dict[str, Agent] = {}
-
-        for node in spec.nodes:
-            stored = self.get_agent(node.agent_name)
-            sys_prompt = (
-                str(stored.topology.get("system_prompt", node.task_prompt))
-                if stored is not None
-                else node.task_prompt
-            )
-            cfg: dict[str, object] = {
-                "name": node.node_id,
-                "description": f"Domain {self.domain} formation node {node.node_id} ({node.agent_name})",
-                "system_prompt": sys_prompt,
-                "model": effective_model,
-            }
-            node_agents[node.node_id] = build_agent_from_config(
-                cfg,
-                session=False,
-                for_swarm=(spec.topology == "hierarchical_swarm"),
-            )
-
-        if spec.topology == "hierarchical_swarm" and node_agents:
-            swarm = Swarm(list(node_agents.values()), max_handoffs=10, max_iterations=10)
-            swarm_res = await swarm.invoke_async(task)
-            return {
-                "formation": spec.name,
-                "domain": self.domain,
-                "topology": spec.topology,
-                "status": str(swarm_res.status),
-                "completed_nodes": len(swarm_res.results),
-                "results": {k: str(v.result).strip() for k, v in swarm_res.results.items()},
-            }
-
-        gb = GraphBuilder()
-        gb.set_max_node_executions(32)
-        gb.set_execution_timeout(120.0)
-        entry_nodes: list[str] = []
-        for node in spec.nodes:
-            gb.add_node(node_agents[node.node_id], node.node_id)
-            if not node.dependencies:
-                entry_nodes.append(node.node_id)
-        for node in spec.nodes:
-            for dep in node.dependencies:
-                gb.add_edge(dep, node.node_id)
-        for entry in entry_nodes:
-            gb.set_entry_point(entry)
-
-        graph = gb.build()
-        graph_res = await graph.invoke_async(task)
-        return {
-            "formation": spec.name,
-            "domain": self.domain,
-            "topology": spec.topology,
-            "status": str(graph_res.status),
-            "completed_nodes": graph_res.completed_nodes,
-            "results": {k: str(v.result).strip() for k, v in graph_res.results.items()},
-        }
+    async def execute_domain_formation(self, formation: Formation, task: str) -> dict[str, Any]:
+        """Run a formation on this domain's model with `Graph.stream_async` and return its final frame."""
+        domain_meta_tools = get_codemode_meta_tools_for_server(self.get_codemode_server())
+        outcome: dict[str, Any] = {}
+        async for frame in stream_formation(
+            task,
+            formation,
+            run_id=f"{self.domain}-{uuid.uuid4().hex[:8]}",
+            model_factory=self.model_factory,
+            tools={t.tool_name: t for t in domain_meta_tools},
+            skills=registered_skills(),
+        ):
+            if "status" in frame:
+                outcome = frame
+        return outcome
 
     def inject_as_fixture(
         self,
@@ -632,39 +600,17 @@ class DomainOrchestrator:
         """Process a task through the domain's tools, memory, skills, or Strands `Agent`."""
         logger.info("DomainOrchestrator[%s] executing task: %s", self.domain, task[:80])
 
-        # Step 1: Check domain memory for existing agent fixtures
-        existing_agents = self.search_domain_memory(task)
-        created_artifacts: list[str] = []
-        if existing_agents:
-            primary = existing_agents[0]
-            logger.info(
-                "Domain[%s] reusing existing agent fixture: %s (v%s)",
-                self.domain,
-                primary.name,
-                primary.version,
-            )
-            summary = (
-                f"Reused active fixture '{primary.name}' (v{primary.version}) "
-                f"in domain {self.domain} to evaluate: {task[:60]}"
-            )
-            return DomainOrchestrationResult(
-                domain=self.domain,
-                status="COMPLETED",
-                result_summary=summary,
-                active_tools_used=[primary.tool_name],
-                created_artifacts=[primary.id],
-            )
-
-        # Step 2: Invoke the domain's Strands Agent directly
         orch_agent = self.build_orchestrator_agent()
-        agent_res: AgentResult = await orch_agent.invoke_async(task)
-        used_tools = list(orch_agent.tool_names)
+        try:
+            agent_res: AgentResult = await orch_agent.invoke_async(task)
+            used_tools = list(orch_agent.tool_names)
+        finally:
+            orch_agent.cleanup()
         return DomainOrchestrationResult(
             domain=self.domain,
             status="COMPLETED",
             result_summary=str(agent_res).strip(),
             active_tools_used=used_tools,
-            created_artifacts=created_artifacts,
         )
 
 
@@ -675,8 +621,6 @@ __all__ = [
     "AgentCard",
     "AgentResult",
     "DomainAgentSpec",
-    "DomainFormationSpec",
     "DomainOrchestrationResult",
     "DomainOrchestrator",
-    "FormationNode",
 ]

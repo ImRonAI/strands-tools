@@ -62,7 +62,7 @@ DENO_NO_PACKAGE_JSON=1 pnpm test:e2e      # = playwright test -c tests/playwrigh
 ```
 
 It spawns, in order: `packages/app/tests/fixtures/static_token_server.py`
-(real Oubliai server, mocked Telnyx HTTP, bearer `e2e-token`), the CORS shim
+(the real Strands server, bearer `e2e-token`), the CORS shim
 `packages/app/tests/e2e/cors-proxy.mjs`, `packages/app/dist/serve.js` (for the
 sandbox origin `:8081`; its `:8080` host origin is unused and gets no
 connection), and `serve.mjs` on `:8090` with `OUBLIAI_DEV_CONNECTION=1` so the
@@ -71,8 +71,8 @@ form is prefilled. The test asserts:
 - the page connects with the fixture token and the picker offers all 14 workspaces,
 - `iframe#app-frame` is mounted at `http://localhost:8081/sandbox.html?csp=…`
   with `sandbox="allow-scripts allow-same-origin allow-forms"`,
-- the AppBridge handshake completes and the inner view shows the fixture's own
-  number `+15555550100`,
+- the AppBridge handshake completes and the inner view shows the `google`
+  workspace's own heading,
 - the theme toggle reaches the view without errors,
 - `GET http://localhost:8081/sandbox.html` carries a `Content-Security-Policy`
   header containing `script-src`,
@@ -81,8 +81,8 @@ form is prefilled. The test asserts:
 - no console errors / page errors; a rejected token never mounts a view; the
   sandbox origin 404s anything but `sandbox.html`.
 
-Screenshots land in `test-results/embed-numbers.png` (full page) and
-`test-results/embed-numbers-view.png` (the sandbox iframe). `test-results/`,
+Screenshots land in `test-results/embed-google.png` (full page) and
+`test-results/embed-google-view.png` (the sandbox iframe). `test-results/`,
 `playwright-report/`, `dist/` and `node_modules/` are gitignored.
 
 To poke at it by hand with the same fixture:

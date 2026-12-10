@@ -12,8 +12,8 @@ import { WORKSPACE_DOMAINS, type WorkspaceDomain } from "../../src/workspace/dom
  *   - the sandbox proxy iframe mounts on the sandbox origin with the renderer
  *     resource's CSP in its query string,
  *   - the AppBridge handshake completes and the host reports `rendered`,
- *   - the inner view shows a value that only the fixture's mocked Telnyx
- *     response for that domain can supply,
+ *   - the inner view shows the heading that only that domain's workspace
+ *     tool result carries,
  *   - the previously mounted iframe is gone and exactly one `#app-frame`
  *     exists,
  *   - the page produced no console errors and the host recorded no error.
@@ -42,26 +42,29 @@ declare global {
 }
 
 /**
- * One value per domain that the inner view renders from the fixture's mocked
- * Telnyx list response (`tests/fixtures/telnyx_mock_responses.json`). Each
- * value sits in a column the server-side workspace declares for that domain
- * (`packages/server/src/oubliai_server/apps/<domain>.py`).
+ * The heading each domain's workspace renders. It is the `title` the
+ * server-side workspace passes to `list_workspace`
+ * (`packages/server/src/strands_server/apps/<domain>.py`; `inspect` lives in
+ * `inspect_app.py`), so it only appears once the real tool result has rendered.
  */
-const FIXTURE_VALUE: Record<WorkspaceDomain, string> = {
-  numbers: "+15555550100",
-  messaging: "Fixture Messaging Profile",
-  fax: "+15555550150",
-  verify: "Fixture Verify Profile",
-  video: "fixture-room-001",
-  meetings: "Fixture Meeting Bot",
-  email: "Fixture welcome email",
-  voice: "Fixture Call Control App",
-  ai: "Fixture Assistant",
-  rag: "fixture-embedding-task",
-  speech: "Fixture Voice Design",
-  storage: "fixture-cache",
-  training: "fixture-training.jsonl",
-  platform: "Fixture Business LLC",
+const WORKSPACE_HEADING: Record<WorkspaceDomain, string> = {
+  google: "Strands Google Workspace (Discovery, OAuth, Gmail, Calendar, Drive)",
+  fun_tools: "Strands Fun Tools Workspace (17 Creative & System Tools)",
+  agent_tools:
+    "Strands Official Agent Tools Workspace (49 Core Tools + Heterogeneous Graph)",
+  pack: "Strands Pack Workspace",
+  youtube: "Strands Pack YouTube Suite Workspace",
+  telegram: "Strands Telegram & Telegram Listener Workspace",
+  zero: "Strands Zero Compiler Toolchain Workspace (20 Tools)",
+  utcp: "Strands UTCP (Universal Tool Calling Protocol) Workspace",
+  harness:
+    "Strands Harness SDK Tools Workspace (Sandbox File I/O, Monty PTC, Subagent, Web)",
+  docs: "Strands Document MCP Server Workspace (search_docs & fetch_doc)",
+  skills:
+    "Strands Agent Skills Workspace (Pattern #2 skill & Pattern #3 use_skill)",
+  ccxt: "Strands CCXT Cryptocurrency Exchange Workspace",
+  inspect: "Strands Inspect & KernelSandbox Workspace",
+  ecosystem: "Strands.my Ecosystem Catalog & Credentials Workspace",
 };
 
 test.describe("workspaces", () => {
@@ -123,7 +126,7 @@ test.describe("workspaces", () => {
     }
 
     const viewFrame = page.frameLocator("iframe#app-frame").frameLocator("iframe");
-    await expect(viewFrame.locator("body")).toContainText(FIXTURE_VALUE[domain], {
+    await expect(viewFrame.locator("body")).toContainText(WORKSPACE_HEADING[domain], {
       timeout: 30_000,
     });
 
@@ -147,9 +150,9 @@ test.describe("workspaces", () => {
   }
 
   test("theme toggle reaches the rendered view as a host-context change", async () => {
-    // The loop ended on `platform`; selecting `numbers` again goes through the
+    // The loop ended on `ecosystem`; selecting `google` again goes through the
     // host teardown one more time and gives the screenshot a known workspace.
-    await selectAndAwaitRender("numbers");
+    await selectAndAwaitRender("google");
 
     const hostTheme = async () =>
       page.evaluate(() => document.documentElement.getAttribute("data-theme"));
@@ -165,7 +168,7 @@ test.describe("workspaces", () => {
       timeout: 30_000,
     });
     await page.screenshot({
-      path: `test-results/workspace-numbers-${initialTheme}.png`,
+      path: `test-results/workspace-google-${initialTheme}.png`,
       fullPage: true,
     });
 
@@ -180,7 +183,7 @@ test.describe("workspaces", () => {
     });
     await expect(viewHtml).toHaveCSS("color-scheme", flipped);
     await page.screenshot({
-      path: `test-results/workspace-numbers-${flipped}.png`,
+      path: `test-results/workspace-google-${flipped}.png`,
       fullPage: true,
     });
 

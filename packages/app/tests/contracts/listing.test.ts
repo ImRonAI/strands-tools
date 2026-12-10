@@ -15,9 +15,9 @@ import {
 // eslint-disable-next-line @typescript-eslint/consistent-type-imports
 import { listModelVisibleToolNames } from "../../src/mcp/tools.js";
 
-test("default listing exposes only the four model-visible tools", async () => {
-  const url = process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl");
-  const token = process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken");
+test("default listing offers the model prompt_MoO and the generative UI tools", async () => {
+  const url = process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl");
+  const token = process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken");
 
   const client = await createMCPClient({
     transport: {
@@ -31,15 +31,31 @@ test("default listing exposes only the four model-visible tools", async () => {
   try {
     const listed = await client.listTools();
     // splitMCPAppTools is part of the adapter contract; the helper under test
-    // must agree with its model-visible bucket and the expected four names.
+    // must agree with its model-visible bucket. The meta tools are app-only.
     const split = splitMCPAppTools(listed);
-    expect(split.modelVisible.tools.length).toBeGreaterThanOrEqual(4);
+    expect(split.modelVisible.tools.map(({ name }) => name).sort()).toEqual(
+      listModelVisibleToolNames(listed),
+    );
     expect(listModelVisibleToolNames(listed)).toEqual([
-      "execute",
+      "choose",
+      "file_manager",
       "generate_prefab_ui",
-      "get_schema",
-      "search",
+      "list_files",
+      "prompt_MoO",
+      "read_file",
+      "request_approval",
+      "search_prefab_components",
+      "show_comparison",
+      "show_comparison_profiles",
+      "show_places",
+      "show_places_map",
+      "show_weather",
     ]);
+    const appVisible = split.appVisible.tools.map(({ name }) => name);
+    for (const metaTool of ["execute", "get_schema", "get_tags", "search", "care_execute"]) {
+      expect(appVisible).toContain(metaTool);
+      expect(listModelVisibleToolNames(listed)).not.toContain(metaTool);
+    }
   } finally {
     await client.close();
   }

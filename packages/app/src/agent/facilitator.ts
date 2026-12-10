@@ -33,7 +33,7 @@ export async function createFacilitator({
   return new ToolLoopAgent({
     model,
     tools,
-    instructions,
+    ...(instructions !== undefined ? { instructions } : {}),
     stopWhen: isStepCount(maxSteps),
   });
 }

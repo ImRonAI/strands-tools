@@ -107,7 +107,7 @@ CREDENTIAL_SCHEMAS: dict[str, CredentialSchemaEntry] = {
     "strands_utcp": {
         "title": "Strands Universal Tool Calling Protocol (UTCP)",
         "env_vars": ["UTCP_CONFIG_PATH"],
-        "auth_tools": ["utcp", "utcp_register_manual"],
+        "auth_tools": [],
     },
     "strands_harness": {
         "title": "Strands Harness & Model Providers (Google Gemini, xAI Grok, Groq, Anthropic, OpenAI, Bedrock, LiteLLM, Ollama, Mistral, Writer, LlamaAPI)",
@@ -142,10 +142,6 @@ CREDENTIAL_SCHEMAS: dict[str, CredentialSchemaEntry] = {
             "EXA_API_KEY",
         ],
         "auth_tools": [
-            "api_key_manager",
-            "api_keys_workspace",
-            "byok_list_configured_keys",
-            "byok_assign_agent",
             "create_harness",
             "use_skill",
             "graph",
@@ -162,7 +158,7 @@ CREDENTIAL_SCHEMAS: dict[str, CredentialSchemaEntry] = {
     "agentskills": {
         "title": "Strands Agent Skills (Pattern #2 skill & Pattern #3 use_skill)",
         "env_vars": ["STRANDS_SKILLS_DIR"],
-        "auth_tools": ["skill", "use_skill", "configure_skill_tools"],
+        "auth_tools": ["skill", "use_skill", "list_available_skills"],
     },
     "strands_ccxt": {
         "title": "Strands CCXT Cryptocurrency Exchange Suite",
@@ -188,7 +184,7 @@ CREDENTIAL_SCHEMAS: dict[str, CredentialSchemaEntry] = {
             "HACKERONE_API_USERNAME",
             "HACKERONE_API_TOKEN",
             "OLOSTEP_API_KEY",
-            "APIFY_API_TOKEN",
+            "APIFY_TOKEN",
             "STIGMER_API_KEY",
             "SQL_DATABASE_URL",
         ],

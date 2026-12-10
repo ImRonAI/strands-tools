@@ -1,28 +1,18 @@
 # pyright: strict
-"""Strands UTCP workspace: Universal Tool Calling Protocol manual registration & execution."""
+"""Strands UTCP workspace: Universal Tool Calling Protocol adapter workspace."""
 
 from fastmcp.apps.app import FastMCPApp
 from prefab_ui.app import PrefabApp
-from pydantic import BaseModel
 
 from strands_server.apps.recipes import (
     ColumnSpec,
     ListSpec,
     list_workspace,
     register_detail_backend,
-    register_form_backend,
     register_list_backend,
 )
 
-GENERATED_TOOLS = frozenset(
-    {"utcp", "utcp_register_manual", "utcp_list_tools", "utcp_search_tools", "utcp_call_tool"}
-)
-
-
-class UtcpActionForm(BaseModel):
-    action: str = "list_tools"
-    query: str = ""
-
+GENERATED_TOOLS: frozenset[str] = frozenset()
 
 COLUMNS = (
     ColumnSpec("name", "Tool"),
@@ -51,9 +41,6 @@ utcp_tool_detail = register_detail_backend(
     id_param="query",
     static_args={"query": "strands_utcp"},
 )
-utcp_action_run = register_form_backend(
-    app, name="utcp_action_run", tool="utcp", model=UtcpActionForm
-)
 
 
 def workspace() -> PrefabApp:
@@ -63,10 +50,8 @@ def workspace() -> PrefabApp:
         columns=COLUMNS,
         detail_backend=utcp_tool_detail,
         detail_fields=(("text", "Details"),),
-        create_form=(UtcpActionForm, utcp_action_run),
         notes=(
-            "Backed by UtcpToolAdapter & UtcpAgentTool from universal-tool-calling-protocol/strands-utcp.",
-            "Supports utcp_register_manual, utcp_list_tools, utcp_search_tools, utcp_call_tool, and utcp.",
+            "Backed by native UtcpToolAdapter & UtcpAgentTool from universal-tool-calling-protocol/strands-utcp.",
         ),
     )
 

@@ -28,8 +28,10 @@ from collections.abc import Callable
 import json
 import logging
 from pathlib import Path
+import shutil
 import sys
 from typing import Annotated, Any, Final, cast
+import uuid
 
 from agentskills import create_skill_agent_tool, create_skill_tool, discover_skills
 from agentskills.models import SkillProperties
@@ -46,6 +48,7 @@ from fastmcp.experimental.transforms.code_mode import (
 )
 from fastmcp.mcp_config import MCPConfig, StdioMCPServer
 from fastmcp.server import create_proxy
+from fastmcp.server.middleware.caching import CallToolSettings, ResponseCachingMiddleware
 from fastmcp.server.providers.aggregate import AggregateProvider
 from fastmcp.server.providers.skills import SkillProvider
 from fastmcp.server.transforms import PromptsAsTools, ResourcesAsTools, ToolTransform
@@ -53,15 +56,21 @@ from fastmcp.tools.base import Tool
 from fastmcp.tools.tool_transform import ToolTransformConfig
 from mcp_types import ToolAnnotations
 from pydantic import Field
+from strands.models.model import Model
 import yaml
 
 from strands_server.catalog_loader import (
+    CODEMODE_SUBAGENT_INSTRUCTIONS,
     SAMPLE_SKILLS_DIR,
     SKILLS_DIR,
     build_core_capability_transforms,
     build_native_tool,
+    get_codemode_meta_tools_for_server,
     load_all_strands_tools,
+    register_codemode_gateway,
 )
+from strands_graph_tool.formation import Formation, stream_formation
+from strands_graph_tool.graph import configure_session_model, registered_skills
 from strands_server.domain_registry import (
     DOMAIN_MCP_SERVERS,
     DOMAIN_OPENAPI_SPECS,
@@ -70,6 +79,7 @@ from strands_server.domain_registry import (
     get_domain_skills,
     get_domain_tools,
 )
+from strands_server.runtime.approval_gate import ApprovalGate
 from strands_server.runtime.inventory import (
     ArtifactRecord,
     ArtifactStatus,
@@ -113,8 +123,12 @@ class OperationsComposition:
         load_openapi_specs: bool = False,
         load_mcp_proxies: bool = False,
         attach_skill_providers: bool = True,
+        model_factory: Callable[[], Model] | None = None,
     ) -> None:
         self.inventory = InventoryEngine(inventory_db_path)
+        self.model_factory = model_factory
+        # The `graph` tool runs its nodes on this model when no Strands agent is the caller.
+        configure_session_model(model_factory)
         self.max_tool_calls = max_tool_calls
         self.mask_error_details = mask_error_details
 
@@ -124,7 +138,9 @@ class OperationsComposition:
         self.domain_skill_properties: dict[DomainName, list[SkillProperties]] = {}
 
         for ns in DOMAINS:
-            self.sub_servers[ns] = FastMCP(f"Strands {ns.title()}", mask_error_details=mask_error_details)
+            sub_server = FastMCP(f"Strands {ns.title()}", mask_error_details=mask_error_details)
+            sub_server.add_middleware(ApprovalGate())
+            self.sub_servers[ns] = sub_server
 
         self._register_governance_tools()
         self._register_universal_meta_tools()
@@ -139,6 +155,12 @@ class OperationsComposition:
         self._load_active_fixtures()
 
         self.operations = self._build_operations_server()
+        for ns in DOMAINS:
+            def _make_gateway_resolver(domain_name: DomainName) -> Callable[[], FastMCP]:
+                return lambda: self.get_domain_codemode_server(domain_name)
+
+            register_codemode_gateway(self.sub_servers[ns], _make_gateway_resolver(ns))
+        register_codemode_gateway(self.operations, self.operations, is_default=True)
 
     def get_sub_server(self, namespace: DomainName) -> FastMCP:
         if namespace not in self.sub_servers:
@@ -158,6 +180,7 @@ class OperationsComposition:
             cm_server.mount(sub)
             cm_server.add_transform(ResourcesAsTools(cm_server))
             cm_server.add_transform(PromptsAsTools(cm_server))
+            cm_server.add_transform(build_core_capability_transforms())
             cm_server.add_transform(
                 ToolTransform(
                     {
@@ -184,9 +207,10 @@ class OperationsComposition:
                 CodeMode(
                     discovery_tools=[GetTags(name="get_tags"), Search(), GetSchemas()],
                     max_tool_calls=self.max_tool_calls,
-                    sandbox_provider=MontySandboxProvider(limits=None),
+                    sandbox_provider=MontySandboxProvider(),
                 )
             )
+            register_codemode_gateway(sub, cm_server)
             self._domain_codemode_servers[namespace] = cm_server
         return self._domain_codemode_servers[namespace]
 
@@ -379,31 +403,57 @@ class OperationsComposition:
         domain_key: DomainName = target_ns if target_ns in DOMAINS else "devops"
         target_server = self.sub_servers[domain_key]
 
-        async def fixture_runner(task: str = "") -> dict[str, Any]:
-            """Execute a promoted domain fixture directly."""
-            output_text = f"Executed fixture {record.target_namespace}_{record.tool_name} (v{record.version}): {task}"
-            if task and ("system_prompt" in record.topology or record.artifact_type == "agent"):
-                try:
-                    from strands_graph_tool.agent_factory import build_agent_from_config
+        async def fixture_runner(task: str) -> dict[str, Any]:
+            """Run a promoted domain fixture on `task` and return its answer."""
+            domain_meta_tools = get_codemode_meta_tools_for_server(
+                self.get_domain_codemode_server(domain_key)
+            )
+            if "nodes" in record.topology:
+                # A formation: compiled onto the SDK's Graph and Swarm and run with `Graph.stream_async`.
+                formation = Formation.model_validate(record.topology)
+                outcome: dict[str, Any] = {}
+                async for frame in stream_formation(
+                    task,
+                    formation,
+                    run_id=f"fixture-{record.id}-{uuid.uuid4().hex[:8]}",
+                    model_factory=self.model_factory,
+                    tools={t.tool_name: t for t in domain_meta_tools},
+                    skills=registered_skills(),
+                ):
+                    if "status" in frame:
+                        outcome = frame
+                return {
+                    "status": outcome["status"],
+                    "fixture_id": record.id,
+                    "version": record.version,
+                    "task": task,
+                    "output": outcome["content"][0]["text"],
+                }
+            if "system_prompt" not in record.topology and record.artifact_type != "agent":
+                raise ValueError(
+                    f"Fixture {record.id} has neither a formation ('nodes') nor an agent ('system_prompt') to run."
+                )
+            from strands_graph_tool.agent_factory import build_agent_from_config
 
-                    cfg = {
-                        "name": record.tool_name,
-                        "description": record.description,
-                        "system_prompt": str(record.topology.get("system_prompt", record.description)),
-                        "model": str(record.topology.get("model", "stub")),
-                    }
-                    agent_obj = build_agent_from_config(cfg, session=False)
-                    res = await agent_obj.invoke_async(task)
-                    output_text = str(res).strip() or output_text
-                except Exception as exc:
-                    logger.debug("Fixture agent fallback for %s: %s", record.id, exc)
-
+            base_prompt = str(record.topology.get("system_prompt", record.description)).strip()
+            effective_prompt = (
+                f"{base_prompt}\n\n{CODEMODE_SUBAGENT_INSTRUCTIONS}"
+                if base_prompt and "## CodeMode Meta-Tool Protocol" not in base_prompt
+                else (base_prompt or CODEMODE_SUBAGENT_INSTRUCTIONS)
+            )
+            cfg: dict[str, object] = {
+                "name": record.tool_name,
+                "description": record.description,
+                "system_prompt": effective_prompt,
+            }
+            agent_obj = build_agent_from_config(cfg, extra_tools=domain_meta_tools, session=False)
+            res = await agent_obj.invoke_async(task)
             return {
                 "status": "success",
                 "fixture_id": record.id,
                 "version": record.version,
                 "task": task,
-                "output": output_text,
+                "output": str(res).strip(),
             }
 
         fixture_tool = Tool.from_function(
@@ -468,10 +518,17 @@ class OperationsComposition:
             self.domain_skill_properties[d] = domain_skills
 
             if domain_skills:
+                def _make_domain_meta_provider(domain_name: DomainName) -> Callable[[], list[Any]]:
+                    return lambda: get_codemode_meta_tools_for_server(
+                        self.get_domain_codemode_server(domain_name)
+                    )
+
                 use_skill_obj: Any = create_skill_agent_tool(
                     domain_skills,
                     primary_dir,
-                    base_agent_model=None,
+                    base_agent_model=self.model_factory() if self.model_factory is not None else None,
+                    additional_tools_provider=_make_domain_meta_provider(d),
+                    include_skill_allowed_tools=False,
                 )
                 skill_tool_obj: Any = create_skill_tool(domain_skills, primary_dir)
                 self.domain_use_skill_tools[d] = cast(Callable[..., Any], use_skill_obj)
@@ -483,7 +540,8 @@ class OperationsComposition:
                     description=(
                         f"Execute a specialized '{d}' domain AgentSkill in an isolated sub-agent (Pattern #3) "
                         f"with its own context, system prompt, `references/` KB, `scripts/` sandbox, "
-                        f"`assets/` tools, and domain `{d}` tools ({len(domain_skills)} domain skills)."
+                        f"`assets/` tools, and the four `{d}` CodeMode meta tools (`get_tags`, `search`, "
+                        f"`get_schema`, `execute`) on the parent's LLM model ({len(domain_skills)} domain skills)."
                     ),
                     tags={d, "skills", "agent_skills", "subagent", "pattern3", "use_skill"},
                 )
@@ -599,8 +657,9 @@ class OperationsComposition:
                     logger.debug("Could not mount OpenAPI spec %s: %s", path.name, exc)
 
     def _mount_mcp_proxies(self) -> None:
-        """Mount the 10 external MCP servers onto their respective domain sub-servers via FastMCP create_proxy."""
+        """Mount external MCP servers onto their respective domain sub-servers via FastMCP create_proxy."""
         repo_root = Path(__file__).resolve().parents[4]
+        has_node = shutil.which("node") is not None
         for d in DOMAINS:
             mcp_rel_paths = DOMAIN_MCP_SERVERS.get(d, ())
             server = self.sub_servers[d]
@@ -609,18 +668,41 @@ class OperationsComposition:
                 if not abs_dir.exists():
                     continue
                 server_slug = abs_dir.name.replace("-", "_").replace(".", "_")
+                stdio_cfg: StdioMCPServer | None = None
                 py_entry = abs_dir / "server.py"
+                node_server_entry = abs_dir / "server" / "index.js"
+                rea_entry = abs_dir / "scripts" / "rea.mjs"
                 if py_entry.exists():
+                    stdio_cfg = StdioMCPServer(
+                        command=sys.executable,
+                        args=[str(py_entry.resolve())],
+                        cwd=str(abs_dir),
+                        keep_alive=False,
+                    )
+                elif has_node and node_server_entry.exists() and (abs_dir / "server" / "node_modules").exists():
+                    stdio_cfg = StdioMCPServer(
+                        command="node",
+                        args=[str(node_server_entry.resolve())],
+                        cwd=str(abs_dir),
+                        keep_alive=False,
+                    )
+                elif has_node and rea_entry.exists() and (abs_dir / "node_modules").exists():
+                    stdio_cfg = StdioMCPServer(
+                        command="node",
+                        args=[str(rea_entry.resolve()), "mcp"],
+                        cwd=str(abs_dir),
+                        keep_alive=False,
+                    )
+                if stdio_cfg is not None:
                     try:
-                        cfg = MCPConfig(
-                            mcpServers={
-                                server_slug: StdioMCPServer(
-                                    command=sys.executable,
-                                    args=[str(py_entry.resolve())],
-                                )
-                            }
+                        cfg = MCPConfig(mcpServers={server_slug: stdio_cfg})
+                        proxy = create_proxy(cfg, mode="auto")
+                        proxy.add_middleware(
+                            ResponseCachingMiddleware(
+                                call_tool_settings=CallToolSettings(enabled=False),
+                                max_item_size=100 * 1024 * 1024,
+                            )
                         )
-                        proxy = create_proxy(cfg)
                         server.mount(proxy, namespace=server_slug)
                         logger.info("Mounted MCP proxy '%s' onto domain '%s'", server_slug, d)
                     except Exception as exc:
@@ -678,7 +760,7 @@ class OperationsComposition:
             CodeMode(
                 discovery_tools=[GetTags(name="get_tags"), Search(), GetSchemas()],
                 max_tool_calls=self.max_tool_calls,
-                sandbox_provider=MontySandboxProvider(limits=None),
+                sandbox_provider=MontySandboxProvider(),
             )
         )
         return operations
@@ -692,6 +774,7 @@ def build_14_domain_operations(
     load_openapi_specs: bool = False,
     load_mcp_proxies: bool = False,
     attach_skill_providers: bool = True,
+    model_factory: Callable[[], Model] | None = None,
 ) -> tuple[FastMCP, OperationsComposition]:
     """Factory creating the 14-domain operations server and its composition manager."""
     composition = OperationsComposition(
@@ -701,6 +784,7 @@ def build_14_domain_operations(
         load_openapi_specs=load_openapi_specs,
         load_mcp_proxies=load_mcp_proxies,
         attach_skill_providers=attach_skill_providers,
+        model_factory=model_factory,
     )
     return composition.operations, composition
 

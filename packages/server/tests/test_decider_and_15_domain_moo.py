@@ -11,8 +11,11 @@ import httpx
 import mcp.types as mt
 import pytest
 
+from model_under_test import model_under_test
+
 from strands_server.operations import (
     NAMESPACE_DOMAINS,
+    OperationsComposition,
     build_15_domain_operations,
 )
 from strands_server.orchestrator import (
@@ -20,10 +23,11 @@ from strands_server.orchestrator import (
     OrchestratorExecutionPlan,
 )
 from strands_server.router import (
-    ALL_QUESTIONS,
+    DOMAIN_QUESTIONS,
     RoutingDecision,
     StrandsDeciderRouter,
 )
+from strands_server.router.decider_router import ACTIVATION_THRESHOLD
 from strands_server.runtime.inventory import (
     ArtifactRecord,
     InventoryEngine,
@@ -52,74 +56,43 @@ def _parse_content_dict(res_content: list[mt.ContentBlock]) -> dict[str, Any]:
     return cast(dict[str, Any], parsed) if isinstance(parsed, dict) else {}
 
 
-@pytest.mark.asyncio
-async def test_decider_router_native_heuristic_routing() -> None:
-    """Verify that StrandsDeciderRouter accurately classifies single-pass domain requests."""
-    router = StrandsDeciderRouter(decider_url="http://127.0.0.1:9999")  # Unreachable port triggers native engine
+# Orchestrators run on a real model with real tools, so every task they are given here only reads.
+READ_ONLY_CARE_TASK = (
+    "How many National Coverage NCD documents does CMS list for Medicare coverage? Use your tools to look it up. "
+    "Read only: do not send, post, write or change anything."
+)
 
-    task = (
-        "Coordinate clinical prior authorization and Medicare CMS coverage for patient P-4019, "
-        "search recent clinical trials for biomarker matches, check schedule in Google Calendar, "
-        "and send an SMS via Telnyx."
-    )
-    decision = await router.route(task)
+DECIDER_TASK = (
+    "Coordinate clinical prior authorization and Medicare CMS coverage for patient P-4019, "
+    "search recent clinical trials for biomarker matches, check schedule in Google Calendar, "
+    "and send an SMS via Telnyx."
+)
+
+
+@pytest.mark.asyncio
+async def test_decider_router_real_decision_model() -> None:
+    """One real `POST /v1/systemone` to the deployed decision model.
+
+    Every domain is rated, and exactly the domains rated at the set level are selected.
+    """
+    router = StrandsDeciderRouter(timeout_seconds=120.0)
+    decision = await router.route(DECIDER_TASK)
 
     assert isinstance(decision, RoutingDecision)
+    assert sorted(decision.scores) == sorted(q.name for q in DOMAIN_QUESTIONS)
+    assert all(0.0 <= score <= 1.0 for score in decision.scores.values())
+    assert decision.active_namespaces == [
+        q.name for q in DOMAIN_QUESTIONS if decision.scores[q.name] >= ACTIVATION_THRESHOLD
+    ]
     assert "care" in decision.active_namespaces
-    assert "bio" in decision.active_namespaces
-    assert "work" in decision.active_namespaces
-    assert "omni" in decision.active_namespaces
-    assert decision.scores["care"] >= 0.50
-    assert decision.scores["omni"] >= 0.50
-    assert len(decision.codemode_tags) == len(decision.active_namespaces)
+    assert decision.codemode_tags == decision.active_namespaces
 
 
 @pytest.mark.asyncio
-async def test_decider_router_mock_http_response() -> None:
-    """Verify that StrandsDeciderRouter consumes upstream HTTP response cleanly."""
-    def handler(request: httpx.Request) -> httpx.Response:
-        data_raw: object = json.loads(request.content.decode("utf-8"))
-        assert isinstance(data_raw, Mapping)
-        data = cast(dict[str, Any], data_raw)
-        assert "state" in data
-        assert len(cast(list[object], data["questions"])) == len(ALL_QUESTIONS)
-        answers: dict[str, Any] = {
-            "meta": 0.10,
-            "gov": 0.05,
-            "devops": 0.95,
-            "sec": 0.85,
-            "device": 0.05,
-            "research": 0.20,
-            "bio": 0.05,
-            "care": 0.05,
-            "work": 0.10,
-            "art": 0.05,
-            "fin": 0.05,
-            "omni": 0.05,
-            "data": 0.10,
-            "store": 0.05,
-            "mem": 0.10,
-            "devops_build_ownership": 0.95,
-            "orchestration_mode": "devops_led_build",
-            "complexity_tier": "complex",
-        }
-        return httpx.Response(200, json={"answers": answers, "source": "upstream_mock"})
-
-    mock_transport = httpx.MockTransport(handler)
-    router = StrandsDeciderRouter(decider_url="http://mock-decider:8000")
-
-    async with httpx.AsyncClient(transport=mock_transport) as client:
-        payload = {"state": "Audit firewall rules and write exploit patch script", "questions": [q.model_dump() for q in ALL_QUESTIONS]}
-        resp = await client.post("http://mock-decider:8000/v1/systemone", json=payload)
-        resp_data: dict[str, Any] = resp.json()
-        decision = router.build_decision(cast(dict[str, Any], resp_data["answers"]))
-
-    assert "devops" in decision.active_namespaces
-    assert "sec" in decision.active_namespaces
-    assert "care" not in decision.active_namespaces
-    assert decision.devops_build_ownership is True
-    assert decision.orchestration_mode == "devops_led_build"
-    assert decision.complexity_tier == "complex"
+async def test_decider_router_raises_when_the_decision_model_does_not_answer() -> None:
+    router = StrandsDeciderRouter(decider_url="http://127.0.0.1:9")
+    with pytest.raises(httpx.ConnectError):
+        await router.route(DECIDER_TASK)
 
 
 @pytest.mark.asyncio
@@ -199,18 +172,31 @@ async def test_15_domain_operations_mounting_and_namespacing(tmp_path: Path) -> 
 async def test_meta_inject_as_fixture_lifecycle(tmp_path: Path) -> None:
     """Verify that a successful graph can be injected into the server and become a live fixture tool."""
     db_file = tmp_path / "fixture_lifecycle.db"
-    _operations, composition = build_15_domain_operations(inventory_db_path=db_file)
+    _operations, composition = build_15_domain_operations(
+        inventory_db_path=db_file,
+        model_factory=model_under_test,
+    )
 
     care_sub = composition.get_sub_server("care")
     inject_tool = await care_sub.get_tool("inject_as_fixture")
     assert inject_tool is not None
 
+    # A formation in the `strands_graph_tool.formation.Formation` shape: two agents in a row. A fixture's nodes
+    # get their domain's own CodeMode meta tools (`get_tags`, `search`, `get_schema`, `execute`) and nothing else.
     topology_payload: dict[str, Any] = {
         "nodes": [
-            {"id": "cms_worker", "type": "agent"},
-            {"id": "notifier", "type": "agent"},
+            {
+                "id": "adder",
+                "instructions": "Use your execute tool to run Python code that returns 4217 + 1893. State the result.",
+                "tools": ["execute"],
+            },
+            {
+                "id": "notifier",
+                "instructions": "Write one sentence that reports the number you were given.",
+                "tools": [],
+            },
         ],
-        "edges": [["cms_worker", "notifier"]],
+        "edges": [{"from": "adder", "to": "notifier"}],
     }
 
     # Call inject_as_fixture directly on domain sub-server
@@ -234,13 +220,16 @@ async def test_meta_inject_as_fixture_lifecycle(tmp_path: Path) -> None:
     assert fixture_tool is not None
     assert fixture_tool.name == "adjudicate_prior_auth"
 
-    # Call the newly mounted fixture tool
-    tool_res = await care_sub.call_tool("adjudicate_prior_auth", {"task": "Patient P-991 prior auth"})
+    # Call the newly mounted fixture tool. The formation runs on the real model as a native Strands Graph.
+    tool_res = await care_sub.call_tool("adjudicate_prior_auth", {"task": "Add the two credit balances."})
     assert not tool_res.is_error
     call_out = _parse_content_dict(tool_res.content)
     assert call_out.get("status") == "success"
     assert call_out.get("fixture_id") == "care_adjudication_flow"
-    assert "Executed fixture" in str(call_out.get("output", ""))
+    output = str(call_out.get("output", ""))
+    assert "Formation status: completed" in output
+    assert "Execution order: adder -> notifier" in output
+    assert "6110" in output.replace(",", "")
 
     # Verify it persisted in inventory
     persisted = composition.inventory.get_artifact("care_adjudication_flow")
@@ -252,41 +241,30 @@ async def test_meta_inject_as_fixture_lifecycle(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_main_orchestrator_care_coordination_e2e(tmp_path: Path) -> None:
-    """Verify that MainOrchestrator routes, plans, scopes CodeMode, and coordinates the Care Coordination workflow."""
+    """The real decision model selects the orchestrators, and each selected orchestrator runs over A2A."""
     db_file = tmp_path / "moo_orchestrator.db"
-    operations, composition = build_15_domain_operations(inventory_db_path=db_file)
-    router = StrandsDeciderRouter(decider_url="http://127.0.0.1:9999")  # Native heuristic fallback
+    _operations, composition = build_15_domain_operations(
+        inventory_db_path=db_file,
+        model_factory=model_under_test,
+    )
+    router = StrandsDeciderRouter(timeout_seconds=120.0)
     orchestrator = MainOrchestrator(router=router, composition=composition)
 
-    task = (
-        "Coordinate clinical care for patient P-4019: verify Medicare CMS coverage for prior authorization, "
-        "query clinical trials for biomarker matches, check schedule in Google Calendar, "
-        "and send confirmation SMS via Telnyx."
-    )
-
-    plan = await orchestrator.route_and_plan(task)
+    plan = await orchestrator.route_and_plan(READ_ONLY_CARE_TASK)
 
     assert isinstance(plan, OrchestratorExecutionPlan)
-    assert "care" in plan.scoped_namespaces
-    assert "bio" in plan.scoped_namespaces
-    assert "work" in plan.scoped_namespaces
-    assert "omni" in plan.scoped_namespaces
+    # Which orchestrators run is the decision model's call, so the test follows its answer.
+    assert plan.scoped_namespaces == plan.decision.active_namespaces
+    assert plan.dispatched_orchestrators
 
-    assert plan.codemode_script is not None
-    assert "care_search_cms" in plan.codemode_script
-    assert "bio_search_clinical_trials" in plan.codemode_script
-    assert "work_file_read" in plan.codemode_script
-    assert "omni_telnyx_send_sms" in plan.codemode_script
-
-    # Execute plan
-    execution = await orchestrator.execute_plan(plan, operations=operations)
+    # Execute plan: every selected orchestrator ran and reported its own A2A task state.
+    execution = await orchestrator.execute_plan(plan)
     assert execution["dispatched_namespaces"] == plan.dispatched_orchestrators
     raw_outputs: object = execution.get("orchestrator_outputs", {})
     assert isinstance(raw_outputs, Mapping)
     outputs_map = cast(dict[str, Any], raw_outputs)
-    assert "care" in outputs_map
-    assert "omni" in outputs_map
-    assert outputs_map["care"]["status"] == "completed"
+    for namespace in plan.dispatched_orchestrators:
+        assert outputs_map[namespace]["status"] == "completed", outputs_map[namespace]
 
 
 @pytest.mark.asyncio
@@ -323,7 +301,12 @@ async def test_domain_orchestrator_pillars_and_asset_coverage(temp_inventory: In
     assert len(unassigned_tools) == 0, f"Unassigned tools found: {unassigned_tools}"
 
     # 4. Instantiate Care Domain Orchestrator and verify 5 pillars
-    care_orch = DomainOrchestrator(domain="care", inventory=temp_inventory)
+    care_composition = OperationsComposition(
+        inventory_db_path=temp_inventory.db_path,
+        load_mcp_proxies=True,
+        model_factory=model_under_test,
+    )
+    care_orch = DomainOrchestrator(domain="care", composition=care_composition)
     assert len(care_orch.assigned_skills) > 0
     assert len(care_orch.assigned_tools) > 0
 
@@ -333,8 +316,6 @@ async def test_domain_orchestrator_pillars_and_asset_coverage(temp_inventory: In
             name="OncologyPriorAuth",
             description="Evaluates oncology drug coverage rules",
             system_prompt="Verify clinical criteria for Medicare Part B/D oncology regimens.",
-            assigned_tools=["care_search_cms", "use_skill"],
-            assigned_skills=["cms-coverage-basics"],
         )
     )
     assert agent_record.id.startswith("care_")
@@ -344,55 +325,45 @@ async def test_domain_orchestrator_pillars_and_asset_coverage(temp_inventory: In
     stored_agents = care_orch.list_agents()
     assert any(a.name == "OncologyPriorAuth" for a in stored_agents)
 
-    # Pillar 3: Execute curated domain skill
-    skill_res = await care_orch.execute_skill(
-        skill_name="cms-coverage-basics",
-        request="Check LCD criteria for Pembrolizumab",
-    )
-    assert skill_res["status"] == "EXECUTED"
-    assert skill_res["domain"] == "care"
+    # Pillar 1: the care domain's CMS Coverage MCP server (`src/mcp/cms-coverage-mcp-server`),
+    # found and called through the domain's own meta tools. This is a real call to the CMS API.
+    cms_tool = "cms_coverage_mcp_server_getReportsNationalCoverageNcd"
+    found = await care_orch.search_tools("national coverage determination NCD report", limit=5)
+    assert cms_tool in found
+    ncd_report = str(await care_orch.execute_codemode(f"return await call_tool('{cms_tool}', {{}})"))
+    assert "'message': 'OK'" in ncd_report
+    assert "'document_type': 'NCD'" in ncd_report
 
-    # Pillar 5: Native Strands A2AServer & A2AAgent + Domain Tools (Google, Slack, Telegram, etc.)
-    omni_orch = DomainOrchestrator(domain="omni", inventory=temp_inventory)
-    work_orch = DomainOrchestrator(domain="work", inventory=temp_inventory)
-    omni_a2a_server = omni_orch.to_a2a_server(http_url="http://omni.a2a.local")
-    work_a2a_server = work_orch.to_a2a_server(http_url="http://work.a2a.local")
-    assert omni_a2a_server.public_agent_card.name == "omni_orchestrator"
-    assert work_a2a_server.public_agent_card.name == "work_orchestrator"
-    omni_card_skills = {s.name for s in omni_a2a_server.public_agent_card.skills}
-    work_card_skills = {s.name for s in work_a2a_server.public_agent_card.skills}
-    for required_tool in (
-        "use_google",
-        "google_auth",
-        "gmail_send",
-        "gmail_reply",
-        "slack",
-        "slack_send_message",
-        "telegram",
-        "telegram_listener",
-        "discord",
-        "twilio_tool",
-        "create_harness",
-        "use_skill",
-        "use_agent",
-        "swarm",
-        "graph",
-        "workflow",
-        "utcp",
-        "a2a_send_message",
-    ):
-        assert required_tool in omni_card_skills, f"Missing {required_tool} in omni_orchestrator A2A skills"
-        assert required_tool in work_card_skills, f"Missing {required_tool} in work_orchestrator A2A skills"
-
+    # Pillar 5: the orchestrator is a native `create_harness()` agent behind a native `A2AServer`.
+    # Its agent card lists what it can do: its own domain's meta tools and `subagent` for its team.
     care_a2a_server = care_orch.to_a2a_server(http_url="http://care.a2a.local")
+    assert care_a2a_server.public_agent_card.name == "care_orchestrator"
     care_card_skills = {s.name for s in care_a2a_server.public_agent_card.skills}
-    for google_tool in ("use_google", "google_auth", "gmail_send", "gmail_reply"):
-        assert google_tool in care_card_skills, f"Missing {google_tool} in care_orchestrator A2A skills"
+    for meta_tool in ("care_get_tags", "care_search", "care_get_schema", "care_execute", "subagent"):
+        assert meta_tool in care_card_skills, f"Missing {meta_tool} in care_orchestrator A2A skills"
 
-    # Execute domain task with memory lookup
-    result = await care_orch.execute_task("Evaluate oncology coverage for patient P-4019")
+    orch_probe = care_orch.build_orchestrator_agent()
+    try:
+        subagent_tool_obj = orch_probe.tool_registry.registry["subagent"]
+        assert type(subagent_tool_obj).__module__ == "strands_harness.tools.subagent"
+        subagent_spec_obj: object = subagent_tool_obj.tool_spec
+        assert isinstance(subagent_spec_obj, Mapping)
+        input_schema_obj = cast(Mapping[str, object], subagent_spec_obj).get("inputSchema")
+        assert isinstance(input_schema_obj, Mapping)
+        json_schema_obj = cast(Mapping[str, object], input_schema_obj).get("json")
+        assert isinstance(json_schema_obj, Mapping)
+        subagent_props_obj = cast(Mapping[str, object], json_schema_obj).get("properties")
+        assert isinstance(subagent_props_obj, Mapping)
+        subagent_prop_keys = {str(k) for k in cast(Mapping[str, object], subagent_props_obj)}
+        assert "model" not in subagent_prop_keys
+    finally:
+        orch_probe.cleanup()
+
+    # A real run on the real model. The orchestrator finds and runs the CMS tool itself.
+    result = await care_orch.execute_task(READ_ONLY_CARE_TASK)
     assert result.status == "COMPLETED"
     assert result.domain == "care"
+    assert result.result_summary
 
 
 @pytest.mark.asyncio
@@ -429,122 +400,93 @@ async def test_domain_skill_provider_resources_and_pattern3_use_skill(tmp_path: 
     from strands_server.orchestrator.domain_orchestrator import DomainOrchestrator
 
     db_file = tmp_path / "domain_skills.db"
-    _operations, composition = build_15_domain_operations(inventory_db_path=db_file)
+    _operations, composition = build_15_domain_operations(
+        inventory_db_path=db_file,
+        model_factory=model_under_test,
+    )
     care_orch = DomainOrchestrator(domain="care", composition=composition)
 
     # 1. Read skill://dbsnp-database/SKILL.md directly from the care domain sub-server
     skill_md = await care_orch.read_skill_resource("dbsnp-database", "SKILL.md")
     assert "dbsnp" in skill_md.lower()
 
-    # 2. Execute Pattern #3 isolated `use_skill` sub-agent on `dbsnp-database`
+    # 2. Execute Pattern #3 isolated `use_skill` sub-agent on `dbsnp-database`, on the real model
     skill_res = await care_orch.execute_skill(
         skill_name="dbsnp-database",
-        request="Look up clinical variant rs7412 in APOE",
-        model="stub",
+        request="Using only the skill's reference material, say in two sentences what dbSNP is. Read only.",
     )
     assert skill_res["status"] == "EXECUTED"
     assert skill_res["domain"] == "care"
     effective_tools = skill_res.get("subagent_effective_tools", [])
     assert "query_skill_references" in effective_tools
     assert "run_skill_script" in effective_tools
-    assert "[stub]" in str(skill_res["result"])
+    for meta_name in ("get_tags", "search", "get_schema", "execute"):
+        assert meta_name in effective_tools
+    assert str(skill_res["result"]).strip()
 
 
 @pytest.mark.asyncio
 async def test_domain_formation_graph_and_native_strands_a2a(tmp_path: Path) -> None:
-    """Verify native Strands GraphBuilder formation execution and native A2AServer <-> A2AAgent handoffs."""
-    from strands_server.orchestrator.domain_orchestrator import (
-        DomainFormationSpec,
-        DomainOrchestrator,
-        FormationNode,
-    )
+    """A domain formation runs as a native Strands Graph, and the orchestrator answers over native A2A."""
+    from strands_graph_tool import Formation
+    from strands_server.orchestrator.domain_orchestrator import DomainOrchestrator
 
     db_file = tmp_path / "domain_a2a.db"
-    _operations, composition = build_15_domain_operations(inventory_db_path=db_file)
+    _operations, composition = build_15_domain_operations(
+        inventory_db_path=db_file,
+        model_factory=model_under_test,
+    )
     care_orch = DomainOrchestrator(domain="care", composition=composition)
-    omni_orch = DomainOrchestrator(domain="omni", composition=composition)
-    care_orch.peer_orchestrators["omni"] = omni_orch
 
-    # 1. Build and execute a multi-node Strands Graph formation in the care domain
-    formation_spec = DomainFormationSpec(
-        name="ClinicalReviewPipeline",
-        topology="pipeline",
-        nodes=[
-            FormationNode(
-                node_id="triage",
-                agent_name="TriageAgent",
-                task_prompt="Assess clinical urgency.",
-                dependencies=[],
-            ),
-            FormationNode(
-                node_id="coverage_check",
-                agent_name="CoverageAgent",
-                task_prompt="Verify Medicare coverage criteria.",
-                dependencies=["triage"],
-            ),
-        ],
+    # 1. Save and run a two-node formation in the care domain
+    formation = Formation.model_validate(
+        {
+            "nodes": [
+                {
+                    "id": "triage",
+                    "instructions": "Classify the request as URGENT or ROUTINE. Answer with one word.",
+                    "tools": [],
+                },
+                {
+                    "id": "coverage_check",
+                    "instructions": "State in one sentence how the request was classified.",
+                    "tools": [],
+                },
+            ],
+            "edges": [{"from": "triage", "to": "coverage_check"}],
+        }
     )
-    saved_formation = care_orch.build_domain_formation(formation_spec)
+    saved_formation = care_orch.build_domain_formation("ClinicalReviewPipeline", formation)
     assert saved_formation.target_namespace == "care"
+    assert saved_formation.topology["edges"] == [{"from": "triage", "to": "coverage_check"}]
 
-    formation_exec = await care_orch.execute_domain_formation(
-        formation_spec,
-        task="Evaluate patient P-4019 oncology regimen",
+    outcome = await care_orch.execute_domain_formation(
+        formation,
+        task="A patient asks whether a routine annual wellness visit is covered.",
     )
-    assert "COMPLETED" in formation_exec["status"]
-    assert formation_exec["completed_nodes"] == 2
-    assert "triage" in formation_exec["results"]
-    assert "coverage_check" in formation_exec["results"]
+    assert outcome["status"] == "success"
+    summary = str(outcome["content"][0]["text"])
+    assert "Formation status: completed" in summary
+    assert "Execution order: triage -> coverage_check" in summary
 
-    # 2. Native Strands A2AServer + A2AAgent (`get_agent_card`, `invoke_async`) & GraphBuilder with A2AAgent nodes
+    # 2. Native Strands A2AServer + A2AAgent (`get_agent_card`, `invoke_async`)
     from a2a.client import ClientConfig
-    from strands.multiagent.graph import GraphBuilder
 
     care_server = care_orch.to_a2a_server(http_url="http://care.a2a.local")
-    omni_server = omni_orch.to_a2a_server(http_url="http://omni.a2a.local")
-
-    async with (
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=care_server.to_starlette_app()),
-            base_url="http://care.a2a.local",
-        ) as care_http,
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=omni_server.to_starlette_app()),
-            base_url="http://omni.a2a.local",
-        ) as omni_http,
-    ):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=care_server.to_starlette_app()),
+        base_url="http://care.a2a.local",
+        timeout=httpx.Timeout(300.0),
+    ) as care_http:
         care_a2a = care_orch.to_a2a_agent(
             endpoint="http://care.a2a.local",
             client_config=ClientConfig(httpx_client=care_http),
         )
-        omni_a2a = omni_orch.to_a2a_agent(
-            endpoint="http://omni.a2a.local",
-            client_config=ClientConfig(httpx_client=omni_http),
-        )
 
-        # Fetch AgentCard directly via A2AAgent.get_agent_card()
-        omni_card = await omni_a2a.get_agent_card()
-        assert omni_card.name == "omni_orchestrator"
-        assert any(s.name == "graph" for s in omni_card.skills)
-        assert any(s.name == "a2a_send_message" for s in omni_card.skills)
+        care_card = await care_a2a.get_agent_card()
+        assert care_card.name == "care_orchestrator"
+        assert any(s.name == "care_execute" for s in care_card.skills)
 
-        # Invoke remote A2A agent directly via A2AAgent.invoke_async() -> returns Strands AgentResult
-        direct_res = await omni_a2a.invoke_async("Dispatch SMS confirmation for patient P-4019")
-        assert "[omni_orchestrator]" in str(direct_res)
-
-        # Build distributed multi-domain GraphBuilder with A2AAgent nodes per Strands docs
-        builder = GraphBuilder()
-        builder.set_max_node_executions(16)
-        builder.set_execution_timeout(120.0)
-        builder.add_node(care_a2a, "care")
-        builder.add_node(omni_a2a, "omni")
-        builder.add_edge("care", "omni")
-        builder.set_entry_point("care")
-        distributed_graph = builder.build()
-
-        dist_result = await distributed_graph.invoke_async("Complete prior auth and notify patient P-4019")
-        assert "COMPLETED" in str(dist_result.status)
-        assert dist_result.completed_nodes == 2
-        assert "[care_orchestrator]" in str(dist_result.results["care"].result)
-        assert "[omni_orchestrator]" in str(dist_result.results["omni"].result)
-
+        # A real, read-only request over A2A. The task state is what the orchestrator itself reported.
+        direct_res = await care_a2a.invoke_async(READ_ONLY_CARE_TASK)
+        assert direct_res.state.get("a2a_task_state") == "completed"

@@ -5,39 +5,20 @@ import type {
   MCPClient,
 } from "@ai-sdk/mcp";
 
-export const MODEL_VISIBLE_TOOLS = [
-  "execute",
-  "generate_prefab_ui",
-  "get_schema",
-  "search",
-] as const;
-
-const MODEL_VISIBLE_TOOL_NAMES: ReadonlySet<string> = new Set(
-  MODEL_VISIBLE_TOOLS,
-);
-
-function modelVisibleDefinitions(definitions: ListToolsResult): ListToolsResult {
-  const { modelVisible } = splitMCPAppTools(definitions);
-
-  return {
-    ...modelVisible,
-    tools: modelVisible.tools.filter(({ name }) =>
-      MODEL_VISIBLE_TOOL_NAMES.has(name),
-    ),
-  };
-}
-
+// The server marks each tool's audience (`_meta.ui.visibility`). `splitMCPAppTools`
+// is the adapter's own reading of that mark, so the model gets exactly the tools
+// the server offers it.
 export function listModelVisibleToolNames(
   definitions: ListToolsResult,
 ): string[] {
-  return modelVisibleDefinitions(definitions).tools
-    .map(({ name }) => name)
+  return splitMCPAppTools(definitions)
+    .modelVisible.tools.map(({ name }) => name)
     .sort();
 }
 
 export async function modelVisibleToolSet(client: MCPClient) {
   const definitions = await client.listTools();
-  return client.toolsFromDefinitions(modelVisibleDefinitions(definitions));
+  return client.toolsFromDefinitions(splitMCPAppTools(definitions).modelVisible);
 }
 
 export function callExecute(

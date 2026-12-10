@@ -198,12 +198,18 @@ def _format_places_summary(places: Sequence[Place], title: str) -> str:
     return f"Showing {len(places)} place(s) in '{title}': " + "; ".join(snippets)
 
 
-async def build_places_result(
-    places: Sequence[Place],
+async def show_places(
+    places: list[Place],
     title: str = "Results",
     subtitle: str | None = None,
 ) -> ToolResult:
-    """Build the PrefabApp and ToolResult for `show_places`."""
+    """Render businesses, healthcare providers, or facilities as host-adaptive Prefab UI cards.
+
+    Includes a photo or monogram media tile, open/closed badge, rating, highlights,
+    action buttons (Directions, Call, Website, and primary Book / Ask agent CTA),
+    an expandable Details panel, and a Shortlist bookmark toggle with a sticky
+    'Compare (n)' tray that launches the 3-level comparison flow.
+    """
     photos = await inline_photos(places)
     shortlisted_count = STATE.places.selectattr("shortlisted").length()
 

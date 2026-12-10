@@ -8,10 +8,8 @@ from strands_server.orchestrator.domain_orchestrator import (
     AgentCard,
     AgentResult,
     DomainAgentSpec,
-    DomainFormationSpec,
     DomainOrchestrationResult,
     DomainOrchestrator,
-    FormationNode,
 )
 from strands_server.orchestrator.main_orchestrator import (
     DEFAULT_ORCHESTRATOR_URLS,
@@ -27,10 +25,8 @@ __all__ = [
     "AgentResult",
     "DEFAULT_ORCHESTRATOR_URLS",
     "DomainAgentSpec",
-    "DomainFormationSpec",
     "DomainOrchestrationResult",
     "DomainOrchestrator",
-    "FormationNode",
     "MainOrchestrator",
     "OrchestratorExecutionPlan",
 ]

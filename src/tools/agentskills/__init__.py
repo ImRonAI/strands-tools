@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from strands import tool as strands_tool
 
-from .agent_model import get_bedrock_agent_model, get_gemini_agent_model
+from .agent_model import get_bedrock_agent_model
 from .discovery import discover_skills
 from .errors import (
     ParseError,
@@ -167,7 +167,6 @@ __all__ = [
     "discover_skills",
     "get_default_skills",
     "get_bedrock_agent_model",
-    "get_gemini_agent_model",
     "generate_skills_prompt",
     "generate_default_system_prompt",
     "generate_skill_instructions_prompt",

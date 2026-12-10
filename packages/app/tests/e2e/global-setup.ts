@@ -1,6 +1,7 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -30,8 +31,10 @@ const SANDBOX_URL = "http://localhost:8081/sandbox.html";
 const STATE_FILE = join(PACKAGE_ROOT, "test-results", "e2e-processes.json");
 const STARTUP_TIMEOUT_MS = 60_000;
 
+type PipedChild = ChildProcessByStdio<null, Readable, Readable>;
+
 function waitForLine(
-  child: ChildProcessWithoutNullStreams,
+  child: PipedChild,
   label: string,
   predicate: (line: string) => boolean,
   timeoutMs: number,
@@ -98,7 +101,7 @@ export default async function globalSetup(): Promise<void> {
   const fixture = spawn(PYTHON, [FIXTURE_SCRIPT], {
     cwd: PACKAGE_ROOT,
     stdio: ["ignore", "pipe", "pipe"],
-  }) as ChildProcessWithoutNullStreams;
+  });
 
   const announcement = await waitForLine(
     fixture,
@@ -120,7 +123,7 @@ export default async function globalSetup(): Promise<void> {
   const proxy = spawn(process.execPath, [CORS_PROXY_SCRIPT, fixtureUrl], {
     cwd: PACKAGE_ROOT,
     stdio: ["ignore", "pipe", "pipe"],
-  }) as ChildProcessWithoutNullStreams;
+  });
   let proxyUrl: string;
   try {
     const proxyAnnouncement = await waitForLine(
@@ -148,7 +151,7 @@ export default async function globalSetup(): Promise<void> {
       OUBLIAI_USER_TOKEN: FIXTURE_TOKEN,
       DENO_NO_PACKAGE_JSON: "1",
     },
-  }) as ChildProcessWithoutNullStreams;
+  });
   serve.stdout.on("data", (chunk: Buffer) => {
     process.stdout.write(`[serve] ${chunk.toString("utf8")}`);
   });

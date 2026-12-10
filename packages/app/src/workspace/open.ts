@@ -27,17 +27,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function readPrefabVersion(raw: Record<string, unknown>): string | undefined {
-  const prefab = raw.$prefab;
+  const prefab = raw["$prefab"];
   if (!isRecord(prefab)) return undefined;
-  return typeof prefab.version === "string" ? prefab.version : undefined;
+  return typeof prefab["version"] === "string" ? prefab["version"] : undefined;
 }
 
 function readToolNames(raw: Record<string, unknown>): readonly string[] {
-  const metadata = raw._meta;
+  const metadata = raw["_meta"];
   if (!isRecord(metadata)) return [];
-  const fastmcp = metadata.fastmcp;
+  const fastmcp = metadata["fastmcp"];
   if (!isRecord(fastmcp)) return [];
-  const toolNames = fastmcp.toolNames;
+  const toolNames = fastmcp["toolNames"];
   if (Array.isArray(toolNames)) {
     return toolNames.every((name) => typeof name === "string") ? toolNames : [];
   }
