@@ -230,7 +230,13 @@ export async function initializeApp(
   // Load inner iframe HTML with CSP and permissions metadata
   const { html, csp, permissions } = await appResourcePromise;
   log.info("Sending UI resource HTML to MCP App", csp ? `(CSP: ${JSON.stringify(csp)})` : "", permissions ? `(Permissions: ${JSON.stringify(permissions)})` : "");
-  await appBridge.sendSandboxResourceReady({ html, csp, permissions });
+  // oubliai: `exactOptionalPropertyTypes`; the reference passes `csp`/`permissions` even
+  // when they are `undefined`, which the SDK's optional params do not accept.
+  await appBridge.sendSandboxResourceReady({
+    html,
+    ...(csp !== undefined ? { csp } : {}),
+    ...(permissions !== undefined ? { permissions } : {}),
+  });
 
   // Wait for inner iframe to be ready
   log.info("Waiting for MCP App to initialize...");
@@ -294,14 +300,33 @@ export function newAppBridge(
   options?: AppBridgeOptions,
 ): AppBridge {
   const serverCapabilities = serverInfo.client.getServerCapabilities();
+  // oubliai: `exactOptionalPropertyTypes`; the reference passes `serverCapabilities?.tools`
+  // and `?.resources` straight through, but the client types their optional keys as
+  // `| undefined`. `listChanged` is the one key `McpUiHostCapabilities` declares for each.
+  const serverTools = serverCapabilities?.tools;
+  const serverResources = serverCapabilities?.resources;
   // oubliai: `null` client + manual handlers (the documented "Without MCP client" form) so
   // the host can enforce the MCP Apps rule: "Host MUST reject `tools/call` requests from
   // apps for tools that don't include "app" in visibility". With a client, `connect()`
   // installs an unchecked `tools/call` forwarder.
   const appBridge = new AppBridge(null, IMPLEMENTATION, {
     openLinks: {},
-    serverTools: serverCapabilities?.tools,
-    serverResources: serverCapabilities?.resources,
+    ...(serverTools
+      ? {
+          serverTools:
+            serverTools.listChanged !== undefined
+              ? { listChanged: serverTools.listChanged }
+              : {},
+        }
+      : {}),
+    ...(serverResources
+      ? {
+          serverResources:
+            serverResources.listChanged !== undefined
+              ? { listChanged: serverResources.listChanged }
+              : {},
+        }
+      : {}),
     // Declare support for model context updates
     updateModelContext: { text: {} },
   }, {
@@ -319,22 +344,15 @@ export function newAppBridge(
   });
 
   const { client } = serverInfo;
-  // Tools absent from `tools/list` (app backends behind CodeMode, addressed by identity)
-  // carry no visibility the host can read; the server's auth applies to them as to any call.
-  appBridge.oncalltool = async (params, extra) => {
-    const tool = serverInfo.tools.get(params.name);
-    if (tool && isToolVisibilityModelOnly(tool)) {
-      throw new Error(`Tool "${params.name}" is not available to apps`);
-    }
-    return client.request({ method: "tools/call", params }, { signal: extra.mcpReq.signal });
-  };
   if (serverCapabilities?.resources) {
     appBridge.onreadresource = async (params, extra) =>
       client.request({ method: "resources/read", params }, { signal: extra.mcpReq.signal });
+    // oubliai: `exactOptionalPropertyTypes`; `params` is optional on both list requests, so
+    // it is left out when the app sends none instead of being passed as `undefined`.
     appBridge.onlistresources = async (params, extra) =>
-      client.request({ method: "resources/list", params }, { signal: extra.mcpReq.signal });
+      client.request({ method: "resources/list", ...(params !== undefined ? { params } : {}) }, { signal: extra.mcpReq.signal });
     appBridge.onlistresourcetemplates = async (params, extra) =>
-      client.request({ method: "resources/templates/list", params }, { signal: extra.mcpReq.signal });
+      client.request({ method: "resources/templates/list", ...(params !== undefined ? { params } : {}) }, { signal: extra.mcpReq.signal });
   }
 
   // Listen for theme changes (from toggle or system) and notify the app
@@ -371,7 +389,15 @@ export function newAppBridge(
   // sending requests immediately after the initialization handshake, so any
   // handlers registered after connect() might miss early requests.
 
+  // Enforce the MCP Apps visibility rule before forwarding: reject tools/call
+  // requests from apps for tools that do not include "app" in visibility.
+  // Tools absent from `tools/list` (app backends behind CodeMode, addressed by
+  // identity) carry no visibility the host can read; the server's auth applies.
   appBridge.oncalltool = async (params, extra) => {
+    const tool = serverInfo.tools.get(params.name);
+    if (tool && isToolVisibilityModelOnly(tool)) {
+      throw new Error(`Tool "${params.name}" is not available to apps`);
+    }
     log.info("Tool call from View:", params.name);
     const direct = (await serverInfo.client.callTool(params, {
       signal: extra.mcpReq.signal,

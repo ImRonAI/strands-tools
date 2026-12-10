@@ -19,32 +19,31 @@ from .agent_factory import (
     register_agent_config,
     resolve_agent_tools,
 )
+from .formation import Formation, FormationCompiler, FormationError, stream_formation
 from .graph import (
-    GraphManager,
-    SkillToolNode,
-    StubModel,
-    build_graph,
     configure_models,
+    configure_session_model,
     configure_skills,
     ensure_default_skills_configured,
     get_model_factories,
     graph,
+    registered_skills,
 )
 
 __all__ = [
     "ConfigDict",
     "ConfigMapping",
-    "GraphManager",
+    "Formation",
+    "FormationCompiler",
+    "FormationError",
     "ModelFactory",
-    "SkillToolNode",
-    "StubModel",
     "agent_from_config",
     "build_agent_from_config",
-    "build_graph",
     "build_subagent_tool_from_config",
     "clear_agent_configs",
     "config_to_preset",
     "configure_models",
+    "configure_session_model",
     "configure_skills",
     "deploy_agent",
     "ensure_default_skills_configured",
@@ -56,5 +55,7 @@ __all__ = [
     "load_agent_config_dict",
     "materialize_agent_bundle",
     "register_agent_config",
+    "registered_skills",
     "resolve_agent_tools",
+    "stream_formation",
 ]

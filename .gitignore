@@ -29,3 +29,5 @@ node_modules/
 # OS & editor files
 .DS_Store
 .screen_monitor/
+packages/app/playwright-report/
+packages/app/test-results/

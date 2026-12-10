@@ -63,13 +63,22 @@ async def client_conn(server_instance: FastMCP) -> AsyncIterator[Client[ClientTr
 async def test_client_catalog_and_workspace_helpers(
     client_conn: Client[ClientTransport],
 ) -> None:
+    # The main agent gets `prompt_MoO` and the generative UI tools. The meta tools are app-only.
     visible = await list_model_visible_tools(client_conn)
-    assert [t.name for t in visible] == [
-        "execute",
+    assert sorted(t.name for t in visible) == [
+        "choose",
+        "file_manager",
         "generate_prefab_ui",
-        "get_schema",
-        "get_tags",
-        "search",
+        "list_files",
+        "prompt_MoO",
+        "read_file",
+        "request_approval",
+        "search_prefab_components",
+        "show_comparison",
+        "show_comparison_profiles",
+        "show_places",
+        "show_places_map",
+        "show_weather",
     ]
 
     tags_res = await get_tags(client_conn)

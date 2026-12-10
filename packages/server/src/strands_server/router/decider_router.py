@@ -11,15 +11,16 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from typing import Any, Final, Literal, Mapping, cast
 
 import httpx
 from pydantic import BaseModel, Field
+from strands.models.model import Model
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DECIDER_URL: Final[str] = "https://iamronhit-strands-decider.hf.space"
+DEFAULT_GEMINI_DECIDER_MODEL: Final[str] = "gemini-3.5-flash-lite"
 ACTIVATION_THRESHOLD: Final[float] = 0.50
 
 OrchestrationMode = Literal[
@@ -250,8 +251,9 @@ class StrandsDeciderRouter:
         self,
         decider_url: str | None = None,
         api_key: str | None = None,
-        timeout_seconds: float = 45.0,
+        timeout_seconds: float = 120.0,
     ) -> None:
+        self._explicit_decider_url = decider_url is not None
         self.decider_url = (
             decider_url
             or os.environ.get("STRANDS_DECIDER_URL")
@@ -291,8 +293,162 @@ class StrandsDeciderRouter:
                 }
         return questions_dict
 
+    def _build_decision_llm(self) -> Model | None:
+        """Build the native Strands `Model` for `LLMDecisionModel` without changing integrated providers."""
+        if self._explicit_decider_url:
+            return None
+        backend = os.environ.get("STRANDS_DECIDER_BACKEND", "auto").strip().lower()
+        if backend == "http":
+            return None
+
+        gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        explicit_decider_model = os.environ.get("STRANDS_DECIDER_MODEL_ID", "").strip()
+
+        if backend == "gemini":
+            if not gemini_key:
+                return None
+            from strands.models.gemini import GeminiModel
+
+            return GeminiModel(
+                client_args={"api_key": gemini_key},
+                model_id=explicit_decider_model or DEFAULT_GEMINI_DECIDER_MODEL,
+            )
+
+        if explicit_decider_model:
+            nim_key = (os.environ.get("NVIDIA_NIM_API_KEY") or "").strip()
+            if explicit_decider_model.startswith("nvidia_nim/") or (
+                nim_key and explicit_decider_model.startswith("moonshotai/")
+            ):
+                from strands_server.domain_server import build_nim_openai_model
+
+                if nim_key:
+                    return build_nim_openai_model(api_key=nim_key, model_id=explicit_decider_model)
+            if "/" in explicit_decider_model:
+                from strands.models.litellm import LiteLLMModel
+
+                prefix = explicit_decider_model.partition("/")[0]
+                key_by_prefix = {
+                    "mistral": os.environ.get("MISTRAL_API_KEY"),
+                    "gemini": gemini_key or None,
+                    "xai": os.environ.get("XAI_API_KEY"),
+                    "openai": os.environ.get("OPENAI_API_KEY"),
+                    "anthropic": os.environ.get("ANTHROPIC_API_KEY"),
+                }
+                api_key = key_by_prefix.get(prefix)
+                if api_key:
+                    return LiteLLMModel(client_args={"api_key": api_key}, model_id=explicit_decider_model)
+                return LiteLLMModel(model_id=explicit_decider_model)
+            if gemini_key:
+                from strands.models.gemini import GeminiModel
+
+                return GeminiModel(client_args={"api_key": gemini_key}, model_id=explicit_decider_model)
+
+        from strands_server.domain_server import default_model_factory_from_env
+
+        factory = default_model_factory_from_env()
+        if factory is not None:
+            return factory()
+
+        if gemini_key:
+            from strands.models.gemini import GeminiModel
+
+            return GeminiModel(client_args={"api_key": gemini_key}, model_id=DEFAULT_GEMINI_DECIDER_MODEL)
+        return None
+
+    async def _route_via_llm_decisions(self, state: str, model: Model) -> RoutingDecision:
+        """Evaluate all 14 domain questions + 4 controls in one call via native Strands SDK."""
+        from strands import Agent
+        from strands.models.litellm import LiteLLMModel
+        from strands.models.openai import OpenAIModel
+
+        rubric = "\n".join(f"- {q.name}: {q.question}" for q in ALL_QUESTIONS)
+        system_prompt = (
+            "You are the Mixture of Orchestrators router. Evaluate the user content against every domain "
+            "and control question below and return the exact structured answer for each key:\n"
+            f"{rubric}"
+        )
+
+        # Native Strands `Agent(..., structured_output_model=...)` uses tool-based structured output
+        # so OpenAI-compatible endpoints that reject empty `tools: []` (such as NVIDIA NIM) work natively.
+        if isinstance(model, OpenAIModel) and not isinstance(model, LiteLLMModel):
+
+            class _RouterAnswers(BaseModel):
+                gov: bool
+                devops: bool
+                sec: bool
+                device: bool
+                research: bool
+                bio: bool
+                care: bool
+                work: bool
+                art: bool
+                fin: bool
+                omni: bool
+                data: bool
+                store: bool
+                mem: bool
+                devops_build_ownership: bool
+                requires_agent_genesis: bool
+                orchestration_mode: OrchestrationMode
+                complexity_tier: ComplexityTier
+
+            router_agent = Agent(
+                model=model,
+                system_prompt=system_prompt,
+                callback_handler=None,
+            )
+            res = await router_agent.invoke_async(state, structured_output_model=_RouterAnswers)
+            parsed = res.structured_output
+            if not isinstance(parsed, _RouterAnswers):
+                raise RuntimeError("Router model did not return structured routing answers.")
+            dumped = parsed.model_dump()
+            answers: dict[str, Any] = {}
+            for q in ALL_QUESTIONS:
+                val: object = dumped.get(q.name)
+                if q.type == "noul":
+                    answers[q.name] = {"type": "noul", "noul": 1.0 if val is True else 0.0}
+                elif q.type == "choice":
+                    answers[q.name] = {"type": "choice", "choice": str(val)}
+                else:
+                    opts = q.options or []
+                    idx = opts.index(str(val)) if str(val) in opts else 1
+                    answers[q.name] = {"type": "score", "score": float(idx)}
+            return self.build_decision(answers)
+
+        from strands.decisions import LLMDecisionModel
+        from strands.decisions.types import Question
+
+        decision_model = LLMDecisionModel(model=model, system_prompt=system_prompt)
+        questions: dict[str, Question] = {}
+        for q in ALL_QUESTIONS:
+            if q.type == "noul":
+                questions[q.name] = {"question": q.question, "choices": "boolean", "uncertainty": False}
+            else:
+                questions[q.name] = {
+                    "question": q.question,
+                    "choices": list(q.options or []),
+                    "uncertainty": False,
+                }
+        result = await decision_model.ask(state, questions)
+        answers = {}
+        for q in ALL_QUESTIONS:
+            ans: object = result.answers.get(q.name)
+            if q.type == "noul":
+                answers[q.name] = {"type": "noul", "noul": 1.0 if ans is True else 0.0}
+            elif q.type == "choice":
+                answers[q.name] = {"type": "choice", "choice": str(ans)}
+            else:
+                opts = q.options or []
+                idx = opts.index(str(ans)) if str(ans) in opts else 1
+                answers[q.name] = {"type": "score", "score": float(idx)}
+        return self.build_decision(answers)
+
     async def route(self, state: str) -> RoutingDecision:
-        """Evaluate task against all 14 domains + 4 controls in a single HTTP request."""
+        """Evaluate task against all 14 domains + 4 controls in a single request."""
+        decision_llm = self._build_decision_llm()
+        if decision_llm is not None:
+            return await self._route_via_llm_decisions(state, decision_llm)
+
         payload: dict[str, Any] = {
             "state": state,
             "model": "strands-decider-latest",
@@ -303,81 +459,15 @@ class StrandsDeciderRouter:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        answers: dict[str, Any] = {}
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                resp = await client.post(f"{self.decider_url}/v1/systemone", json=payload, headers=headers)
-                if resp.status_code == 200:
-                    resp_data: dict[str, Any] = resp.json()
-                    raw_ans: object = resp_data.get("answers")
-                    if isinstance(raw_ans, dict):
-                        raw_dict: dict[object, object] = raw_ans  # pyright: ignore[reportUnknownVariableType]
-                        for k, v in raw_dict.items():
-                            answers[str(k)] = v
-                else:
-                    logger.warning("Decider server returned HTTP %d: %s", resp.status_code, resp.text)
-        except Exception as exc:
-            logger.info("Decider HTTP call failed (%s). Evaluating with local native Decider heuristic.", exc)
-
-        if not answers:
-            answers = self._evaluate_native_heuristic(state)
-
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            resp = await client.post(f"{self.decider_url}/v1/systemone", json=payload, headers=headers)
+        resp.raise_for_status()
+        resp_data: dict[str, Any] = resp.json()
+        raw_ans: object = resp_data.get("answers")
+        if not isinstance(raw_ans, dict) or not raw_ans:
+            raise RuntimeError(f"The decision model at {self.decider_url} returned no answers.")
+        answers: dict[str, Any] = {str(k): v for k, v in cast(dict[object, object], raw_ans).items()}
         return self.build_decision(answers)
-
-    def _evaluate_native_heuristic(self, state: str) -> dict[str, Any]:
-        """Local deterministic fallback matching Decider model questions."""
-        s = state.lower()
-        answers: dict[str, Any] = {}
-
-        keyword_patterns: Mapping[str, list[str]] = {
-            "gov": ["inventory", "version", "budget", "approval", "money", "telemetry", "opentelemetry", "prefab", "report", "spend"],
-            "devops": ["code", "shell", "cron", "batch", "repl", "interpreter", "npm", "build", "script", "terminal", "bash", "execute", "run"],
-            "sec": ["vulnerability", "hackerone", "cloudflare", "waf", "security", "threat", "audit", "cve", "penetration", "secret"],
-            "device": ["android", "adb", "ios", "simulator", "cardputer", "screen", "mobile", "device", "hardware", "phone"],
-            "research": ["search", "scrape", "tavily", "exa", "bright_data", "youtube", "transcript", "bm25", "retrieve", "arxiv", "paper", "web"],
-            "bio": ["bioinformatics", "genomics", "protein", "dna", "rna", "pubchem", "chembl", "openfda", "clinvar", "gtex", "uniprot", "alphafold", "variant", "biomarker", "trial", "drug"],
-            "care": ["care", "patient", "clinical", "cms", "medicare", "coverage", "ehr", "fhir", "hl7", "dicom", "claim", "prior auth"],
-            "work": ["google", "gmail", "calendar", "drive", "docs", "sheets", "slides", "pdf", "excel", "xlsx", "file", "journal", "meeting"],
-            "art": ["cad", "3d", "mesh", "slice", "diffuser", "image", "video", "nova reels", "audio", "music", "strudel", "resume", "cv", "rendercv", "diagram"],
-            "fin": ["market", "crypto", "ccxt", "exchange", "trading", "order", "ticker", "web3", "token", "erc8004", "bitchat", "bitcoin", "ethereum"],
-            "omni": ["telegram", "slack", "telnyx", "sms", "phone", "call", "voice", "tts", "speak", "a2a", "message", "chat"],
-            "data": ["sql", "database", "sqlalchemy", "sqlglot", "table", "schema", "query", "lineage", "calculator"],
-            "store": ["s3", "storage", "bucket", "gcs", "aws", "upload", "key-value", "redis", "blob", "filetree"],
-            "mem": ["memory", "mem0", "recall", "state", "session", "preference", "fact", "mongodb", "elasticsearch"],
-        }
-
-        for domain, kws in keyword_patterns.items():
-            score = 0.05
-            for kw in kws:
-                if re.search(r"\b" + re.escape(kw) + r"\b", s):
-                    score += 0.45
-            answers[domain] = min(0.99, max(0.01, round(score, 2)))
-
-        is_coding = any(k in s for k in ["implement", "code", "write", "build", "script", "debug", "fix", "test"])
-        answers["devops_build_ownership"] = 0.95 if is_coding else 0.10
-
-        is_genesis = any(k in s for k in ["spawn", "create agent", "synthesize agent", "formation", "fixture", "new agent", "build agent"])
-        answers["requires_agent_genesis"] = 0.95 if is_genesis else 0.10
-
-        if any(k in s for k in ["build", "implement", "create tool", "write script", "code"]):
-            answers["orchestration_mode"] = "devops_led_build"
-        elif any(k in s for k in ["swarm", "multi-agent", "team", "handoff"]):
-            answers["orchestration_mode"] = "a2a_multi_orchestrator_swarm"
-        elif any(k in s for k in ["chain", "pipeline", "sequential"]):
-            answers["orchestration_mode"] = "codemode_chained_script"
-        else:
-            answers["orchestration_mode"] = "single_orchestrator"
-
-        if any(k in s for k in ["critical", "high spend", "production", "million", "deploy all"]):
-            answers["complexity_tier"] = "critical_high_spend"
-        elif any(k in s for k in ["complex", "architecture", "multi", "pipeline"]):
-            answers["complexity_tier"] = "complex"
-        elif len(state.split()) > 20:
-            answers["complexity_tier"] = "standard"
-        else:
-            answers["complexity_tier"] = "trivial"
-
-        return answers
 
     @staticmethod
     def _extract_noul_float(val: object) -> float:
@@ -429,11 +519,6 @@ class StrandsDeciderRouter:
             scores[q.name] = score
             if score >= ACTIVATION_THRESHOLD:
                 active_namespaces.append(q.name)
-
-        if not active_namespaces:
-            # Fallback to devops as default execution domain
-            active_namespaces.append("devops")
-            scores["devops"] = max(scores.get("devops", 0.0), 0.55)
 
         devops_own_score = self._extract_noul_float(answers.get("devops_build_ownership", 0.0))
         devops_build_ownership = devops_own_score >= ACTIVATION_THRESHOLD or "devops" in active_namespaces

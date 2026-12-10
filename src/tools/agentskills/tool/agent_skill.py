@@ -24,14 +24,13 @@ import shutil
 import subprocess
 import sys
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence, Sequence
 from pathlib import Path
 from typing import Annotated, Any
 
 from strands import Agent, tool
 from strands.models import Model, ModelRouter
 
-from ..agent_model import get_gemini_agent_model
 from ..errors import SkillActivationError
 from ..models import SkillProperties
 from ..parser import load_instructions
@@ -586,26 +585,28 @@ def _resolve_skill_tools(
     call_assigned_tools: list[Any] | None = None,
     tool_registry: dict[str, Any] | None = None,
     tool_resolver: Callable[[str], Any] | None = None,
+    include_skill_allowed_tools: bool = True,
 ) -> list[Any]:
     """Combine and deduplicate all tools assigned to a Pattern #3 skill sub-agent, including subdirectory tools."""
     raw_items: list[Any] = []
     # Automatically attach `references/` KB tool, `scripts/` sandbox tool, and `assets/` component tool when present!
     raw_items.extend(build_skill_subdirectory_tools(skill))
-    if _GLOBAL_DEFAULT_ADDITIONAL_TOOLS:
+    if include_skill_allowed_tools and _GLOBAL_DEFAULT_ADDITIONAL_TOOLS:
         raw_items.extend(_GLOBAL_DEFAULT_ADDITIONAL_TOOLS)
     if additional_tools:
         raw_items.extend(additional_tools)
-    if per_skill_tools and skill.name in per_skill_tools:
-        raw_items.extend(per_skill_tools[skill.name])
-    if skill.name in _GLOBAL_PER_SKILL_TOOLS:
-        raw_items.extend(_GLOBAL_PER_SKILL_TOOLS[skill.name])
-    if skill.allowed_tools:
-        for token in re.split(r"[,\s]+", skill.allowed_tools):
-            token = token.strip()
-            if token:
-                raw_items.append(token)
-    if call_assigned_tools:
-        raw_items.extend(call_assigned_tools)
+    if include_skill_allowed_tools:
+        if per_skill_tools and skill.name in per_skill_tools:
+            raw_items.extend(per_skill_tools[skill.name])
+        if skill.name in _GLOBAL_PER_SKILL_TOOLS:
+            raw_items.extend(_GLOBAL_PER_SKILL_TOOLS[skill.name])
+        if skill.allowed_tools:
+            for token in re.split(r"[,\s]+", skill.allowed_tools):
+                token = token.strip()
+                if token:
+                    raw_items.append(token)
+        if call_assigned_tools:
+            raw_items.extend(call_assigned_tools)
 
     resolved: list[Any] = []
     seen_keys: set[str] = set()
@@ -626,6 +627,8 @@ def create_skill_agent_tool(
     base_agent_model: Model | ModelRouter | None = None,
     additional_tools: list[Any] | None = None,
     *,
+    additional_tools_provider: Callable[[], Sequence[Any]] | None = None,
+    include_skill_allowed_tools: bool = True,
     per_skill_tools: dict[str, list[Any]] | None = None,
     tool_registry: dict[str, Any] | None = None,
     available_tools_registry: dict[str, Any] | None = None,
@@ -662,11 +665,8 @@ def create_skill_agent_tool(
 
     explicit_base_model: Model | ModelRouter | None = base_agent_model
 
-    def _resolve_active_skill_model(model_override: str | None = None) -> Model | ModelRouter | None:
-        """Resolve the active Model or ModelRouter for a Pattern #3 skill sub-agent."""
-        from strands_harness import defaults as _harness_defaults
-        from strands_harness.models import resolve_model
-
+    def _resolve_active_skill_model(model_override: str | None = None) -> Model | ModelRouter | str | None:
+        """Return the model for a Pattern #3 skill sub-agent in the form `Agent(model=...)` accepts."""
         if model_override and model_override.strip():
             raw_spec = model_override.strip()
             try:
@@ -679,18 +679,16 @@ def create_skill_agent_tool(
                         return built
             except Exception:
                 pass
-            return resolve_model(raw_spec, _harness_defaults.DEFAULT_MODEL)
+            return raw_spec
 
         if explicit_base_model is not None:
             return explicit_base_model
-
         try:
-            return resolve_model(None, _harness_defaults.DEFAULT_MODEL)
+            from strands_graph_tool.graph import get_session_model
+
+            return get_session_model()
         except Exception:
-            try:
-                return get_gemini_agent_model()
-            except Exception:
-                return None
+            return None
 
     def get_skill_subdirectories(skill_name: str) -> dict[str, list[str]]:
         """Return the discovered `references/`, `scripts/`, and `assets/` files for a skill."""
@@ -722,7 +720,7 @@ def create_skill_agent_tool(
         ] = None,
         model: Annotated[
             str | None,
-            "Optional model override (e.g. 'google/gemini-4-argon', 'openai/gpt-6.1-sol', 'anthropic/claude-sonnet-5-5', 'xai/grok-4.7', 'groq/qwen/qwen3.8-27b', 'mistral/zai-glm-5-3-flash', 'bedrock/global.anthropic.claude-sonnet-5-3', 'bedrock-mantle/openai.gpt-6.1-sol', 'ollama/kimi-k3', 'litellm/claude-sonnet-5-5', 'writer/palmyra-x6'). If omitted, automatically resolves from configured API keys.",
+            "Optional model override: a name registered with `configure_models`, or a model id passed to `Agent(model=...)` unchanged. If omitted, the configured base model or the SDK default is used.",
         ] = None,
     ) -> AsyncIterator[Any]:
         """Execute a specialized skill in an isolated sub-agent with real-time streaming (Pattern #3).
@@ -737,8 +735,8 @@ def create_skill_agent_tool(
             request: Specific request or task for the skill sub-agent to accomplish
             assigned_tools: Optional list of additional tool names from the Strands tool registry
                 to assign to this skill sub-agent for this execution.
-            model: Optional model override string (e.g. 'google/gemini-4-argon', 'openai/gpt-6.1-sol',
-                'anthropic/claude-sonnet-5-5', 'xai/grok-4.7', 'groq/qwen/qwen3.8-27b').
+            model: Optional model override: a name registered with `configure_models`, or a model id
+                passed to `Agent(model=...)` unchanged.
 
         Yields:
             dict: Intermediate events with keys: skill_name, agent, event, assigned_tools
@@ -756,13 +754,17 @@ def create_skill_agent_tool(
             logger.info(f"Streaming skill '{skill.name}' execution in isolated sub-agent")
 
             instructions = load_instructions(skill.path)
+            combined_additional: list[Any] = list(additional_tools or [])
+            if additional_tools_provider is not None:
+                combined_additional.extend(additional_tools_provider())
             effective_tools = _resolve_skill_tools(
                 skill,
-                additional_tools=additional_tools,
+                additional_tools=combined_additional,
                 per_skill_tools=per_skill_tools,
                 call_assigned_tools=assigned_tools,
                 tool_registry=effective_registry,
                 tool_resolver=tool_resolver,
+                include_skill_allowed_tools=include_skill_allowed_tools,
             )
 
             active_model = _resolve_active_skill_model(model)
@@ -772,6 +774,7 @@ def create_skill_agent_tool(
                 active_model,
                 effective_tools,
                 sandbox=sandbox,
+                include_skill_allowed_tools=include_skill_allowed_tools,
             )
 
             result = None
@@ -815,10 +818,11 @@ def create_skill_agent_tool(
 def _create_skill_agent(
     skill: SkillProperties,
     instructions: str,
-    model: Model | ModelRouter | None = None,
+    model: Model | ModelRouter | str | None = None,
     additional_tools: list[Any] | None = None,
     *,
     sandbox: Any | None = None,
+    include_skill_allowed_tools: bool = True,
 ) -> Agent:
     """Create a sub-agent configured for a specific skill with header, resources, subdirectory tools, and assigned tools."""
     skill_name = skill.name
@@ -829,13 +833,25 @@ def _create_skill_agent(
     tools = _resolve_skill_tools(
         skill,
         additional_tools=additional_tools,
+        include_skill_allowed_tools=include_skill_allowed_tools,
     )
 
     if tools:
-        tool_list_str = ", ".join(
+        tool_names_list = [
             str(getattr(t, "tool_name", getattr(t, "__name__", str(t)))) for t in tools
-        )
+        ]
+        tool_list_str = ", ".join(tool_names_list)
         system_prompt += f"\n\n## Assigned Tools\nYou have been assigned the following tools: `{tool_list_str}`.\n"
+        if {"get_tags", "search", "get_schema", "execute"} <= set(tool_names_list):
+            system_prompt += (
+                "\n## CodeMode Meta-Tool Protocol\n"
+                "- Discover domain/catalog tools via `get_tags` and `search`.\n"
+                "- ALWAYS call `get_schema(tools=[...], detail=\"detailed\")` before calling `execute` "
+                "(never `detail=\"brief\"`, which omits parameter schemas).\n"
+                "- `execute` runs async Python in a restricted Monty sandbox where ONLY "
+                "`await call_tool(\"<tool_name>\", {...})` (always two arguments: tool name and params dict) "
+                "is available — standard library OS/network/shell modules (`subprocess`, `urllib`, `os`) do not exist.\n"
+            )
 
     agent_kwargs: dict[str, Any] = {
         "model": model,

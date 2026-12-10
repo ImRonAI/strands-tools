@@ -1,328 +1,325 @@
 # pyright: strict
-"""Regression tests for the minimal async streaming graph tool.
+"""Tests for the `graph` tool and its formation compiler.
 
-Construction-only: no model or network calls. Executors are built and
-inspected structurally, matching how the official strands_tools graph
-tool is exercised without provider credentials.
+The first tests compile formations and inspect the SDK objects that come out. The last two
+run formations on the real model (`model_under_test`). Nothing is stubbed or mocked.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-from typing import cast
+from typing import Any, cast
 
 import pytest
+from model_under_test import model_under_test
+from pydantic import ValidationError
 from strands import Agent
-from strands.models.model import Model
+# strands 1.64.0 declares `JSONSchema = dict` (strands/types/tools.py), which strict mode reads as unknown.
+from strands import tool  # pyright: ignore[reportUnknownVariableType]
 from strands.multiagent import Swarm
 from strands.multiagent.graph import Graph
-from strands.types.content import Messages, SystemContentBlock
-from strands.types.streaming import StreamEvent
-from strands.types.tools import ToolChoice, ToolResult, ToolSpec
 
-from strands_graph_tool import GraphManager, build_graph, configure_models, configure_skills, graph
+from strands_graph_tool import Formation, FormationCompiler, FormationError, graph, registered_skills
 
 
-def nested_topology() -> dict[str, object]:
-    return {
-        "nodes": [
-            {"id": "planner", "system_prompt": "Plan."},
-            {
-                "id": "team",
-                "type": "swarm",
-                "agents": [
-                    {"id": "r1", "system_prompt": "Research."},
-                    {"id": "r2", "system_prompt": "Review."},
-                ],
-            },
-            {
-                "id": "flow",
-                "type": "workflow",
-                "tasks": [
-                    {"task_id": "a", "description": "Collect."},
-                    {"task_id": "b", "description": "Analyze.", "dependencies": ["a"]},
-                ],
-            },
-            {
-                "id": "fan",
-                "type": "parallel",
-                "agents": [
-                    {"id": "p1", "system_prompt": "One."},
-                    {"id": "p2", "system_prompt": "Two."},
-                ],
-            },
-            {
-                "id": "inner",
-                "type": "graph",
-                "nodes": [{"id": "x", "system_prompt": "X."}],
-            },
-        ],
-        "edges": [
-            {"from": "planner", "to": "team"},
-            {"from": "team", "to": "flow"},
-            {"from": "flow", "to": "fan"},
-            {"from": "fan", "to": "inner"},
-        ],
+@tool
+def team_budget(team: str) -> str:
+    """Return the remaining budget for a team."""
+    budgets = {
+        "ops": "Team ops has 4217 credits left this quarter.",
+        "eng": "Team eng has 1893 credits left this quarter.",
     }
+    return budgets.get(team, f"No budget on file for team {team}.")
 
 
-def test_nested_formations_compile_to_native_executors() -> None:
-    g = build_graph(nested_topology())
-    assert isinstance(g, Graph)
-    assert type(g.nodes["planner"].executor) is Agent
-    assert isinstance(g.nodes["team"].executor, Swarm)
-    assert isinstance(g.nodes["flow"].executor, Graph)
-    assert isinstance(g.nodes["fan"].executor, Graph)
-    assert isinstance(g.nodes["inner"].executor, Graph)
-
-
-def test_workflow_dependencies_become_nested_graph_edges() -> None:
-    g = build_graph(nested_topology())
-    flow = g.nodes["flow"].executor
-    assert isinstance(flow, Graph)
-    assert any(
-        edge.from_node.node_id == "a" and edge.to_node.node_id == "b"
-        for edge in flow.edges
+def compiler() -> FormationCompiler:
+    return FormationCompiler(
+        model_factory=model_under_test,
+        tools={"team_budget": team_budget},
+        mcp={},
+        skills=registered_skills(),
+        storage=None,
+        run_id="test",
     )
 
 
-def test_parallel_agents_are_sibling_entry_nodes() -> None:
-    g = build_graph(nested_topology())
-    fan = g.nodes["fan"].executor
-    assert isinstance(fan, Graph)
-    assert set(fan.nodes) == {"p1", "p2"}
-    assert not fan.edges
+def compile_formation(spec: dict[str, Any]) -> Graph:
+    formation = Formation.model_validate(spec)
+    return compiler().compile(formation.model_dump(by_alias=True, exclude_none=True)).root
 
 
-def test_parent_model_and_tools_inherit_like_the_official_tool() -> None:
-    parent = Agent()
-    g = build_graph({"nodes": [{"id": "solo", "system_prompt": "Solo."}]}, parent_agent=parent)
-    solo_exec = g.nodes["solo"].executor
-    assert isinstance(solo_exec, Agent)
-    assert solo_exec.model is parent.model
-
-
-def test_node_model_id_resolves_through_registered_factories() -> None:
-    class StubModel(Model):
-        def __init__(self, tag: str) -> None:
-            self.tag = tag
-
-        def update_config(self, **model_config: object) -> None:  # pragma: no cover
-            del model_config
-
-        def get_config(self) -> dict[str, object]:  # pragma: no cover
-            return {}
-
-        async def structured_output(
-            self,
-            output_model: object,
-            prompt: Messages,
-            system_prompt: str | None = None,
-            **kwargs: object,
-        ) -> AsyncGenerator[dict[str, object], None]:  # pragma: no cover
-            del output_model, prompt, system_prompt, kwargs
-            if False:
-                yield {}
-            raise NotImplementedError
-
-        async def stream(
-            self,
-            messages: Messages,
-            tool_specs: list[ToolSpec] | None = None,
-            system_prompt: str | None = None,
-            *,
-            tool_choice: ToolChoice | None = None,
-            system_prompt_content: list[SystemContentBlock] | None = None,
-            **kwargs: object,
-        ) -> AsyncGenerator[StreamEvent, None]:  # pragma: no cover
-            del messages, tool_specs, system_prompt, tool_choice, system_prompt_content, kwargs
-            if False:
-                yield {}
-            raise NotImplementedError
-
-    configure_models({"alt/model": lambda: StubModel("alt")})
-    parent = Agent()
-    g = build_graph(
+NESTED: dict[str, Any] = {
+    "nodes": [
+        {"id": "planner", "instructions": "Plan.", "tools": []},
         {
-            "nodes": [
-                {"id": "inherit", "system_prompt": "I."},
-                {"id": "override", "system_prompt": "O.", "model_id": "alt/model"},
-            ]
+            "id": "team",
+            "swarm": {
+                "agents": [
+                    {"id": "r1", "description": "researches", "instructions": "Research.", "tools": ["team_budget"]},
+                    {"id": "r2", "description": "reviews", "instructions": "Review.", "tools": []},
+                ],
+                "entry_point": "r2",
+                "max_handoffs": 3,
+            },
         },
-        parent_agent=parent,
-    )
-    inherit_exec = g.nodes["inherit"].executor
-    override_exec = g.nodes["override"].executor
-    assert isinstance(inherit_exec, Agent)
-    assert isinstance(override_exec, Agent)
-    assert inherit_exec.model is parent.model
-    assert isinstance(override_exec.model, StubModel)
-    assert override_exec.model.tag == "alt"
+        {
+            "id": "inner",
+            "graph": {
+                "nodes": [
+                    {"id": "x", "instructions": "X.", "tools": []},
+                    {"id": "y", "instructions": "Y.", "tools": []},
+                ],
+                "edges": [{"from": "x", "to": "y"}],
+            },
+        },
+        {"id": "report", "instructions": "Report.", "tools": []},
+    ],
+    "edges": [
+        {"from": "planner", "to": "team"},
+        {"from": "planner", "to": "inner"},
+        {"from": "team", "to": "report"},
+        {"from": "inner", "to": "report"},
+    ],
+}
 
-    with pytest.raises(ValueError, match="Unknown model_id"):
-        build_graph(
-            {"nodes": [{"id": "bad", "system_prompt": "?", "model_id": "nope"}]},
-            parent_agent=parent,
-        )
-    configure_models({})
+
+def test_schema_infers_node_types_and_rejects_unknown_fields() -> None:
+    formation = Formation.model_validate(NESTED)
+    assert [node.type for node in formation.nodes] == ["agent", "swarm", "graph", "agent"]
+
+    skill_node = Formation.model_validate({"nodes": [{"id": "s", "skill": "file-processing"}]}).nodes[0]
+    assert skill_node.type == "skill_agent"
+
+    with pytest.raises(ValidationError):
+        Formation.model_validate({"nodes": [{"id": "a", "instructions": "A.", "model": "any-model"}]})
 
 
-def test_swarm_members_are_uniquely_named_agents() -> None:
-    g = build_graph(nested_topology())
-    team = g.nodes["team"].executor
+def test_compiler_builds_native_graph_swarm_and_nested_graph() -> None:
+    root = compile_formation(NESTED)
+    assert isinstance(root, Graph)
+    assert set(root.nodes) == {"planner", "team", "inner", "report"}
+
+    planner = root.nodes["planner"].executor
+    assert isinstance(planner, Agent)
+    assert planner.system_prompt == "Plan."
+
+    team = root.nodes["team"].executor
     assert isinstance(team, Swarm)
     assert set(team.nodes) == {"r1", "r2"}
-    assert all(type(node.executor) is Agent for node in team.nodes.values())
+    assert "team_budget" in team.nodes["r1"].executor.tool_names
+    assert "team_budget" not in team.nodes["r2"].executor.tool_names
+
+    inner = root.nodes["inner"].executor
+    assert isinstance(inner, Graph)
+    assert {(edge.from_node.node_id, edge.to_node.node_id) for edge in inner.edges} == {("x", "y")}
+
+    assert {(edge.from_node.node_id, edge.to_node.node_id) for edge in root.edges} == {
+        ("planner", "team"),
+        ("planner", "inner"),
+        ("team", "report"),
+        ("inner", "report"),
+    }
+    assert {node.node_id for node in root.entry_points} == {"planner"}
 
 
-def test_unknown_node_type_is_rejected() -> None:
-    with pytest.raises(ValueError, match="Unknown node type"):
-        build_graph({"nodes": [{"id": "bad", "type": "mesh", "system_prompt": "?"}]})
+def test_planned_nodes_are_path_qualified() -> None:
+    formation = Formation.model_validate(NESTED)
+    compiled = compiler().compile(formation.model_dump(by_alias=True, exclude_none=True))
+    planned = {node.node_id: node.node_type for node in compiled.planned}
+    assert planned == {
+        "planner": "agent",
+        "team": "swarm",
+        "team/r1": "agent",
+        "team/r2": "agent",
+        "inner": "graph",
+        "inner/x": "agent",
+        "inner/y": "agent",
+        "report": "agent",
+    }
+    assert {"from": "inner/x", "to": "inner/y"} in compiled.edges
 
 
-def test_tool_is_registered_with_official_name() -> None:
+def test_compiler_rejects_bad_topologies() -> None:
+    with pytest.raises(FormationError, match="duplicate node ids"):
+        compile_formation({"nodes": [{"id": "a", "instructions": "A."}, {"id": "a", "instructions": "B."}]})
+
+    with pytest.raises(FormationError, match="are not available to formations"):
+        compile_formation({"nodes": [{"id": "a", "instructions": "A.", "tools": ["no_such_tool"]}]})
+
+    with pytest.raises(FormationError, match="requires unknown gate node"):
+        compile_formation(
+            {"nodes": [{"id": "a", "instructions": "A.", "tools": [], "requires": [{"node": "nope", "contains": "OK"}]}]}
+        )
+
+    with pytest.raises(FormationError, match="edge references unknown node"):
+        compile_formation(
+            {"nodes": [{"id": "a", "instructions": "A.", "tools": []}], "edges": [{"from": "a", "to": "missing"}]}
+        )
+
+    with pytest.raises(FormationError, match="needs 'instructions'"):
+        compile_formation({"nodes": [{"id": "a", "tools": []}]})
+
+
+def test_skill_agent_runs_on_a_registered_sdk_skill() -> None:
+    skill = registered_skills()["file-processing"]
+    root = compile_formation(
+        {"nodes": [{"id": "expert", "skill": "file-processing", "instructions": "Be brief.", "tools": []}]}
+    )
+    expert = root.nodes["expert"].executor
+    assert isinstance(expert, Agent)
+    prompt = expert.system_prompt or ""
+    assert skill.instructions in prompt
+    assert prompt.rstrip().endswith("Be brief.")
+    assert "skills" in expert.tool_names
+
+    with pytest.raises(FormationError, match="registered skill name"):
+        compile_formation({"nodes": [{"id": "bad", "skill": "no-such-skill", "tools": []}]})
+
+
+def test_tool_is_registered_with_the_examples_signature() -> None:
     assert graph.tool_name == "graph"
+    json_schema: dict[str, Any] = cast(dict[str, Any], graph.tool_spec["inputSchema"])["json"]
+    properties: dict[str, Any] = json_schema["properties"]
+    assert set(properties) == {"task", "formation"}
+    assert json_schema["required"] == ["task", "formation"]
 
 
-async def _collect_graph_events(**kwargs: object) -> list[ToolResult]:
-    tool_fn = cast(
-        object,
-        getattr(graph, "_tool_func"),
-    )
-    gen = cast(AsyncGenerator[ToolResult, None], getattr(tool_fn, "__call__")(**kwargs))
-    return [e async for e in gen]
-
-
-async def test_create_list_delete_stream_through_the_async_generator() -> None:
-    events = await _collect_graph_events(action="create", graph_id="g1", topology=nested_topology())
-    assert events[-1]["status"] == "success"
-
-    events = await _collect_graph_events(action="create", graph_id="g1", topology=nested_topology())
-    assert events[-1]["status"] == "error"  # duplicate id, official behavior
-
-    events = await _collect_graph_events(action="list")
-    assert "g1" in events[-1]["content"][0].get("text", "")
-
-    events = await _collect_graph_events(action="delete", graph_id="g1")
-    assert events[-1]["status"] == "success"
-
-    events = await _collect_graph_events(action="delete", graph_id="g1")
-    assert events[-1]["status"] == "error"  # already gone
-
-
-async def test_execute_without_create_is_an_error_result() -> None:
-    events = await _collect_graph_events(action="execute", graph_id="missing", task="run")
-    assert events[-1]["status"] == "error"
-    assert "not found" in events[-1]["content"][0].get("text", "")
-
-
-async def test_unknown_action_is_an_error_result() -> None:
-    events = await _collect_graph_events(action="pause")
-    assert events[-1]["status"] == "error"
-    assert "Unknown action" in events[-1]["content"][0].get("text", "")
-
-
-def test_workflow_task_with_skill_compiles_to_skill_agent_node() -> None:
-    import sys
-    from pathlib import Path
-
-    pkg = Path(__file__).parent.parent / "src/strands_tools/sessions_and_skills/sample_agent_skills"
-    sys.path.insert(0, str(pkg))
-    from agentskills import discover_skills
-
-    skills_dir = Path(__file__).parent / "fixtures_skills"
-    skill_dir = skills_dir / "wf-skill"
-    (skill_dir / "references").mkdir(parents=True, exist_ok=True)
-    (skill_dir / "scripts").mkdir(parents=True, exist_ok=True)
-    (skill_dir / "SKILL.md").write_text(
-        "---\nname: wf-skill\ndescription: Workflow test skill\n---\n# Body\n"
-    )
-    (skill_dir / "references" / "kb.md").write_text("knowledge")
-    (skill_dir / "scripts" / "go.py").write_text("print('go')")
-
-    class StubModel(Model):
-        config: dict[str, object] = {}
-
-        def update_config(self, **model_config: object) -> None:
-            del model_config
-
-        def get_config(self) -> dict[str, object]:
-            return {}
-
-        async def structured_output(
-            self,
-            output_model: object,
-            prompt: Messages,
-            system_prompt: str | None = None,
-            **kwargs: object,
-        ) -> AsyncGenerator[dict[str, object], None]:
-            del output_model, prompt, system_prompt, kwargs
-            if False:
-                yield {}
-            raise NotImplementedError
-
-        async def stream(
-            self,
-            messages: Messages,
-            tool_specs: list[ToolSpec] | None = None,
-            system_prompt: str | None = None,
-            *,
-            tool_choice: ToolChoice | None = None,
-            system_prompt_content: list[SystemContentBlock] | None = None,
-            **kwargs: object,
-        ) -> AsyncGenerator[StreamEvent, None]:
-            del messages, tool_specs, system_prompt, tool_choice, system_prompt_content, kwargs
-            if False:
-                yield {}
-            raise NotImplementedError
-
-    configure_skills(discover_skills(str(skills_dir)), base_agent_model=StubModel())
-    try:
-        g = build_graph(
-            {
-                "nodes": [
+BUDGET_FORMATION: dict[str, Any] = {
+    "nodes": [
+        {
+            "id": "budget_ops",
+            "description": "looks up ops",
+            "instructions": "Look up the remaining budget for team ops with your tool and state it in one sentence.",
+            "tools": ["team_budget"],
+        },
+        {
+            "id": "budget_eng",
+            "description": "looks up eng",
+            "instructions": "Look up the remaining budget for team eng with your tool and state it in one sentence.",
+            "tools": ["team_budget"],
+        },
+        {
+            "id": "qa",
+            "description": "checks both numbers are present",
+            "instructions": (
+                "You receive two budget statements. If both a number for ops and a number for eng are present, "
+                "answer with both numbers and end with 'VERDICT: PASS'. Otherwise end with 'VERDICT: FAIL'."
+            ),
+            "tools": [],
+        },
+        {
+            "id": "writers",
+            "description": "writes the final line",
+            "requires": [{"node": "qa", "contains": "VERDICT: PASS"}],
+            "swarm": {
+                "agents": [
                     {
-                        "id": "flow",
-                        "type": "workflow",
-                        "tasks": [
-                            {"task_id": "collect", "description": "Collect."},
-                            {"task_id": "expert", "skill": "wf-skill", "dependencies": ["collect"]},
-                        ],
-                    }
-                ]
-            }
-        )
-        flow = g.nodes["flow"].executor
-        assert isinstance(flow, Graph)
-        expert_exec = flow.nodes["expert"].executor
-        assert isinstance(expert_exec, Agent)
-        prompt = expert_exec.system_prompt or ""
-        assert str(skill_dir / "scripts" / "go.py") in prompt
-        assert str(skill_dir / "references" / "kb.md") in prompt
-        assert any(
-            e.from_node.node_id == "collect" and e.to_node.node_id == "expert"
-            for e in flow.edges
-        )
-
-        with pytest.raises(Exception, match="not found"):
-            build_graph(
-                {
-                    "nodes": [
-                        {
-                            "id": "flow2",
-                            "type": "workflow",
-                            "tasks": [{"task_id": "bad", "skill": "no-such-skill"}],
-                        }
-                    ]
-                }
-            )
-    finally:
-        configure_skills([])
+                        "id": "adder",
+                        "description": "adds the two budgets",
+                        "instructions": "Add the ops and eng credits together, then hand off to summarizer with the total.",
+                        "tools": [],
+                    },
+                    {
+                        "id": "summarizer",
+                        "description": "writes the final sentence",
+                        "instructions": (
+                            "Write one final sentence stating the ops credits, the eng credits and the total. "
+                            "Do not hand off."
+                        ),
+                        "tools": [],
+                    },
+                ],
+                "entry_point": "adder",
+                "max_handoffs": 4,
+            },
+        },
+    ],
+    "edges": [
+        {"from": "budget_ops", "to": "qa"},
+        {"from": "budget_eng", "to": "qa"},
+        {"from": "qa", "to": "writers"},
+    ],
+    "execution_timeout": 240,
+}
 
 
-def test_manager_state_is_isolated_per_graph_id() -> None:
-    manager = GraphManager()
-    assert manager.create("a", {"nodes": [{"id": "n", "system_prompt": "N."}]})["status"] == "success"
-    assert manager.create("a", {"nodes": [{"id": "n", "system_prompt": "N."}]})["status"] == "error"
-    assert manager.delete("a")["status"] == "success"
-    assert manager.delete("a")["status"] == "error"
+async def run_graph_tool(task: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
+    caller = Agent(model=model_under_test(), tools=[team_budget, graph], callback_handler=None)
+    return [frame async for frame in graph(task=task, formation=Formation.model_validate(spec), agent=caller)]
+
+
+def frames_of(frames: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+    return [frame for frame in frames if frame.get("type") == kind]
+
+
+async def test_real_run_parallel_nodes_fan_in_gate_and_nested_swarm() -> None:
+    frames = await run_graph_tool("Report how many credits ops and eng have left, and the total.", BUDGET_FORMATION)
+
+    topology = frames[0]
+    assert topology["type"] == "graph_topology"
+    assert {node["node_id"] for node in topology["nodes"]} == {
+        "budget_ops",
+        "budget_eng",
+        "qa",
+        "writers",
+        "writers/adder",
+        "writers/summarizer",
+    }
+
+    started = [frame["node_id"] for frame in frames_of(frames, "multiagent_node_start")]
+    # Both entry nodes start before the node that waits for both of them.
+    assert set(started[:2]) == {"budget_ops", "budget_eng"}
+    assert started.index("qa") > 1
+    assert started.index("writers") > started.index("qa")
+    assert "writers/adder" in started
+
+    fan_in = [handoff for handoff in frames_of(frames, "multiagent_handoff") if handoff["to_node_ids"] == ["qa"]]
+    assert fan_in and set(fan_in[0]["from_node_ids"]) == {"budget_ops", "budget_eng"}
+
+    tool_inputs: list[dict[str, Any]] = []
+    for frame in frames_of(frames, "multiagent_node_stream"):
+        message: dict[str, Any] = frame["event"].get("message") or {}
+        blocks: list[dict[str, Any]] = message.get("content", [])
+        for block in blocks:
+            if "toolUse" in block and block["toolUse"]["name"] == "team_budget":
+                tool_inputs.append(block["toolUse"]["input"])
+    assert {"team": "ops"} in tool_inputs
+    assert {"team": "eng"} in tool_inputs
+
+    stopped = {frame["node_id"]: frame["node_result"]["status"] for frame in frames_of(frames, "multiagent_node_stop")}
+    assert stopped["qa"] == "completed"
+    assert stopped["writers"] == "completed"
+
+    final = frames[-1]
+    assert final["status"] == "success"
+    text = final["content"][0]["text"].replace(",", "")
+    assert "Formation status: completed" in text
+    assert "4217" in text and "1893" in text and "6110" in text
+
+
+async def test_real_run_failed_gate_cancels_the_node_and_reports_an_error() -> None:
+    spec: dict[str, Any] = {
+        "nodes": [
+            {
+                "id": "qa",
+                "instructions": "Whatever you are given, answer with exactly: VERDICT: FAIL",
+                "tools": [],
+            },
+            {
+                "id": "publish",
+                "instructions": "Publish the result.",
+                "tools": [],
+                "requires": [{"node": "qa", "contains": "VERDICT: PASS"}],
+            },
+        ],
+        "edges": [{"from": "qa", "to": "publish"}],
+        "execution_timeout": 120,
+    }
+    frames = await run_graph_tool("Decide whether to publish.", spec)
+
+    cancelled = frames_of(frames, "multiagent_node_cancel")
+    assert [frame["node_id"] for frame in cancelled] == ["publish"]
+    assert "did not pass" in cancelled[0]["message"]
+
+    final = frames[-1]
+    assert final["status"] == "error"
+    assert "## publish [completed]" not in final["content"][0]["text"]

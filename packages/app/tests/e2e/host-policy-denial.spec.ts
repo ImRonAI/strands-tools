@@ -151,7 +151,7 @@ test("host refuses to render a renderer resource with the wrong MIME type", asyn
     .toBe("connected");
 
   // When: a workspace is selected.
-  await page.locator("#workspace-select").selectOption("numbers");
+  await page.locator("#workspace-select").selectOption("google");
 
   // Then: the host records the MIME rejection from the official check…
   await expect

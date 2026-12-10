@@ -8,12 +8,13 @@ Mirrors the FastMCP 4.1.0 reference architecture:
 - `GenerativeUI` (`generate_prefab_ui` + `ui://prefab/generative.html`) is a provider of the root server.
 - `TasksExtension` is registered on the root server.
 - 14 domain `FastMCPApp` workspaces sit on `operations` before `CodeMode`.
+- Each of the 14 MoO domains is its own FastMCP server with its own `CodeMode`, mounted on the root under its namespace (`<domain>_get_tags`, `<domain>_search`, `<domain>_get_schema`, `<domain>_execute`).
 - Native `ResponseCachingMiddleware`, `PingMiddleware`, `TimingMiddleware`, and `@server.completion` argument completion are enabled on the root server.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import logging
 import os
 import shutil
@@ -41,9 +42,6 @@ except Exception:
 
 import mcp_types
 from fastmcp import FastMCP
-from fastmcp.apps.approval import Approval
-from fastmcp.apps.choice import Choice
-from fastmcp.apps.file_upload import FileUpload
 from fastmcp.apps.generative import GenerativeUI
 from fastmcp.experimental.transforms.code_mode import (
     CodeMode,
@@ -59,16 +57,25 @@ from fastmcp.server.completions import CompletionReference, CompletionValues
 from fastmcp.server.middleware.caching import CallToolSettings, ResponseCachingMiddleware
 from fastmcp.server.middleware.ping import PingMiddleware
 from fastmcp.server.middleware.timing import TimingMiddleware
+from fastmcp.server.providers.skills import SkillProvider
 from fastmcp.server.transforms import PromptsAsTools, ResourcesAsTools, ToolTransform
 from fastmcp.tools.tool_transform import ToolTransformConfig
 from fastmcp_tasks import TasksExtension
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from strands.models.model import Model
+
 from strands_server.apps import ALL_APPS
-from strands_server.catalog_loader import register_catalog_on_operations
+from strands_server.apps.moo import build_moo_app
+from strands_server.catalog_loader import (
+    SKILLS_DIR,
+    register_catalog_on_operations,
+    register_codemode_gateway,
+)
 from strands_server.operations import OperationsComposition
 from strands_server.orchestrator.main_orchestrator import MainOrchestrator
+from strands_server.orchestrator.prompt_moo import PromptMoO
 from strands_server.runtime.approval_gate import ApprovalGate
 from strands_server.runtime.sandbox import prepare_prefab_sandbox_env
 from strands_server.runtime.tasks import build_tasks_extension, register_task_tools
@@ -79,39 +86,27 @@ SERVER_NAME = "Strands Tools MCP"
 DEFAULT_MAX_TOOL_CALLS: int | None = None
 logger = logging.getLogger(__name__)
 
-SERVER_INSTRUCTIONS = """Strands Tools & Agent Factory MCP Server (FastMCP 4.1.0 CodeMode + Agent Skills + Prefab UI).
+SERVER_INSTRUCTIONS = """Strands Tools & Agent Factory MCP Server (FastMCP 4.1.0 + 14-Domain Mixture of Orchestrators + Host-Adaptive Prefab UI).
 
-## 1. Progressive Tool Discovery & Execution (CodeMode)
-All 400+ Strands tools, multi-agent orchestrators, interactive apps, and resource/prompt bridges are accessed through four root discovery & execution tools:
-1. `get_tags(detail="brief" | "full")`: Browse capability domains (`strands_tools`, `strands_harness`, `skills`, `strands_pack`, `strands_google`, `strands_fun_tools`, `strands_ccxt`, `strands_telegram`, `strands_zero`, `strands_utcp`, `strands_docs`, `strands_inspect`, `ecosystem`).
-2. `search(query=..., tags=[...], detail="brief" | "detailed" | "full")`: Find tools by keyword and/or tag filter.
-3. `get_schema(tools=[...], detail="detailed" | "full")`: Inspect exact JSON parameter schemas before calling unfamiliar tools.
-4. `execute(code="return await call_tool('<tool_name>', {...})")`: Run async Python scripts that chain multiple `await call_tool(...)` calls in a single round-trip.
+You are the Main Orchestrator for this MCP server. You do NOT call low-level domain tools directly — you prompt the Mixture of Orchestrators (`prompt_MoO`) and render interactive Generative UI for the user as results stream in and complete.
 
-## 2. Discovering & Using Agent Skills (`skill://` Resources & Skill Tools)
-Agent Skills can be discovered and executed in three complementary ways inside `execute`:
-- **Catalog & Resource Discovery**:
-  - `await call_tool("list_available_skills", {"query": "..."})` returns every skill with its `skill_md_uri` (`skill://{name}/SKILL.md`), `manifest_uri` (`skill://{name}/_manifest`), and `template_uri` (`skill://{name}/{path*}`).
-  - `await call_tool("list_resources", {})` and `await call_tool("read_resource", {"uri": "skill://<skill_name>/SKILL.md"})` or `skill://<skill_name>/_manifest` read skill files directly as MCP resources inside `execute`.
-- **Pattern #2 (In-Context Skill Loading)**:
-  - `await call_tool("skill", {"skill_name": "<name>", "resource_path": "references/..."})` loads the skill's instructions or supporting files into your context.
-- **Pattern #3 (Isolated Sub-Agent Execution)**:
-  - `await call_tool("use_skill", {"skill_name": "<name>", "request": "<task>", "assigned_tools": ["calculator", ...]})` runs the skill in an isolated sub-agent with its own `references/` KB, `scripts/` sandbox, `assets/`, and assigned Strands tools.
-  - `await call_tool("configure_skill_tools", {"action": "inspect" | "assign_skill" | "set_global" | "list_assignable", ...})` configures tools available to skill sub-agents.
+## 1. Prompting the Mixture of Orchestrators (`prompt_MoO`)
+All 400+ Strands tools, 14 operational domains (`gov`, `devops`, `sec`, `device`, `research`, `bio`, `care`, `work`, `art`, `fin`, `omni`, `data`, `store`, `mem`), Agent Skills (`skill://`), MCP proxies, and multi-agent formations are executed by domain-scoped orchestrators via `prompt_MoO`.
+Each selected domain orchestrator receives its own engineered prompt, domain-scoped CodeMode meta-tools (`<domain>_get_tags`, `<domain>_search`, `<domain>_get_schema`, `<domain>_execute`), curated domain skills, and operating instructions, and runs in parallel.
 
-## 3. Multi-Agent Orchestration (`create_harness`, `graph`, `workflow`, `swarm`)
-- `create_harness`: Build and register a `strands_harness` agent so `graph` nodes can reference it by name.
-- `graph`: Heterogeneous DAG orchestrator supporting `agent`, `create_harness`, `use_skill`, `swarm`, `workflow`, and `parallel` nodes.
-- `workflow`: Task-DAG orchestration with priorities and dependencies.
-- `swarm`: Autonomous handoff-based multi-agent team execution.
+Use `prompt_MoO` for any task requiring research, clinical/CMS/care data, bioinformatics, finance, code/devops, workspace automation, or multi-domain execution:
+- Start a run: `prompt_MoO(prompt="...")` — sends the prompt to the Decision API (`StrandsDeciderRouter`) to rate all 14 domains and select the exact domain orchestrators needed, then has the Prompt Agent write a structured plan rendered inline in the user's Plan & Confirmation view. Once the user clicks Approve in that view, every selected orchestrator receives its engineered prompt and begins working in parallel while streaming live progress and results into the view.
+- Stream/check progress or read outputs: `prompt_MoO(run_id="...")` — returns live per-orchestrator status, active tool calls, partial streaming output while running, and full completed orchestrator outputs once finished.
+- Request plan revisions or follow-up work: `prompt_MoO(run_id="...", feedback="...")` — sends feedback back to the same Prompt Agent session to revise an unapproved plan or produce a follow-up plan after a run finishes (which again requires user approval).
 
-## 4. Curated Host-Adaptive UI Components (`show_places`, `show_places_map`, `show_weather`, `show_comparison`, `show_comparison_profiles`)
+## 2. Generative UI & Curated Host-Adaptive Components (`show_places`, `show_places_map`, `show_weather`, `show_comparison`, `show_comparison_profiles`, `generate_prefab_ui`, `search_prefab_components`)
+As orchestrator results arrive from `prompt_MoO` (incrementally while running and when completed), present structured, visual, interactive views directly in the user's interface instead of dumping walls of prose:
 - Always prefer the curated root UI tools over free-form `generate_prefab_ui` when presenting:
   - Businesses, healthcare providers, or facilities (`show_places`): renders host-adaptive cards with actions (`Directions`, `Call`, `Website`, `Book`/`Ask agent`), expandable `Details`, and a Shortlist bookmark tray with `Compare (n)`.
-  - Interactive maps with pinned locations (`show_places_map`): renders a MapLibre GL + OpenFreeMap vector map (`ui://strands-ui/places-map.html`) with numbered pins, interactive hover cards with working host actions, and a synced side list. Every pinned place requires `latitude` and `longitude` — if you only have a ZIP code or street address, web-search the ZIP code or address for coordinates before calling `show_places_map`. Never pass Google Places API results to `show_places_map`.
+  - Interactive maps with pinned locations (`show_places_map`): renders a MapLibre GL + OpenFreeMap vector map (`ui://strands-ui/places-map.html`) with numbered pins, interactive hover cards with working host actions, and a synced side list. Every pinned place requires `latitude` and `longitude` — if you only have a ZIP code or street address, gather coordinates (e.g. via `prompt_MoO`) before calling `show_places_map`. Never pass Google Places API results to `show_places_map`.
   - Weather & forecasts (`show_weather`): server-side Google Weather API + Geocoding card (defaults to `units="imperial"` for °F and mph).
   - 3-level comparison flow: `show_comparison` (Level-1 side-by-side table with `.sx-best` highlights, source links, and selectable `SuggestedField` chips) → `show_comparison_profiles` (Level-2/Level-3 rich profiles with fit-score `Ring`, strengths, watch-outs, key facts, and per-section/per-profile `Dig deeper` actions).
-- For any other custom UI built with `generate_prefab_ui`, load `skill://prefab-design-system/assets/house.css` (and `skill://prefab-design-system/SKILL.md`), pass `data={"house_css": ...}`, and apply `PrefabApp(css=[data["house_css"]])` so every component inherits the host workspace's colors, fonts, radii, and light/dark theme.
+- For dashboards, reports, calculators, tables, charts, or any custom interactive UI built with `generate_prefab_ui` (and `search_prefab_components`), read the MCP resources `skill://prefab-design-system/assets/house.css` and `skill://prefab-design-system/SKILL.md` when available, pass `data={"house_css": ...}`, and apply `PrefabApp(css=[data["house_css"]])` so every component inherits the host workspace's colors, fonts, radii, and light/dark theme.
 """
 
 EXECUTE_DESCRIPTION = (
@@ -170,31 +165,22 @@ def _register_skill_and_orchestration_prompts(operations: FastMCP) -> None:
             f"**Goal**: {goal}\n\n"
             "Run the following inside `execute(code=...)`:\n"
             "```python\n"
-            "# 1. Create and register a specialized harness agent\n"
+            "# 1. Create and register a specialized harness agent (inherits CodeMode meta tools & parent model)\n"
             "await call_tool('create_harness', {\n"
             "    'name': 'specialist',\n"
-            "    'instructions': 'You are a domain specialist.',\n"
-            "    'model': 'stub',\n"
+            "    'instructions': 'You are a domain specialist. Use calculator and current_time via get_schema + execute when needed.',\n"
             "    'include_default_tools': False,\n"
-            "    'tools': ['calculator', 'current_time'],\n"
             "})\n\n"
-            "# 2. Compose a heterogeneous graph combining create_harness + use_skill\n"
-            "await call_tool('graph', {\n"
-            "    'action': 'create',\n"
-            "    'graph_id': 'mission_graph',\n"
-            "    'topology': {\n"
-            "        'nodes': [\n"
-            "            {'id': 'planner', 'type': 'create_harness', 'harness': 'specialist'},\n"
-            "            {'id': 'skill_worker', 'type': 'use_skill', 'skill_name': 'file-processing', 'assigned_tools': ['calculator']},\n"
-            "        ],\n"
-            "        'edges': [{'from': 'planner', 'to': 'skill_worker'}],\n"
-            "        'entry_point': 'planner',\n"
-            "    },\n"
-            "})\n"
+            "# 2. Run a formation: a researcher, then a reviewer that waits for it\n"
             "result = await call_tool('graph', {\n"
-            "    'action': 'execute',\n"
-            "    'graph_id': 'mission_graph',\n"
             f"    'task': {goal!r},\n"
+            "    'formation': {\n"
+            "        'nodes': [\n"
+            "            {'id': 'researcher', 'instructions': 'Gather the facts the task needs, using calculator or current_time if helpful.'},\n"
+            "            {'id': 'reviewer', 'instructions': 'Check the facts and write the final answer.'},\n"
+            "        ],\n"
+            "        'edges': [{'from': 'researcher', 'to': 'reviewer'}],\n"
+            "    },\n"
             "})\n"
             "return result\n"
             "```"
@@ -251,6 +237,9 @@ def _register_completion_handler(target_server: FastMCP) -> None:
         return None
 
 
+META_TOOLS = ("get_tags", "search", "get_schema", "execute")
+
+
 def build_proxied_servers() -> list[tuple[str, FastMCP]]:
     """Build proxies for Telnyx, REA, and founder's servers in src/mcp."""
     proxies: list[tuple[str, FastMCP]] = []
@@ -268,7 +257,14 @@ def build_proxied_servers() -> list[tuple[str, FastMCP]]:
                     )
                 }
             )
-            proxies.append(("telnyx", create_proxy(cfg)))
+            telnyx_proxy = create_proxy(cfg, mode="auto")
+            telnyx_proxy.add_middleware(
+                ResponseCachingMiddleware(
+                    call_tool_settings=CallToolSettings(enabled=False),
+                    max_item_size=100 * 1024 * 1024,
+                )
+            )
+            proxies.append(("telnyx", telnyx_proxy))
         except Exception as e:
             logger.warning("Failed to build telnyx proxy: %s", e)
     else:
@@ -281,12 +277,19 @@ def build_proxied_servers() -> list[tuple[str, FastMCP]]:
         if shutil.which("node") and (DEFAULT_REA_DIR / "node_modules").exists():
             rea_p = create_rea_proxy()
             if rea_p:
+                rea_p.add_middleware(
+                    ResponseCachingMiddleware(
+                        call_tool_settings=CallToolSettings(enabled=False),
+                        max_item_size=100 * 1024 * 1024,
+                    )
+                )
                 proxies.append(("rea", rea_p))
     except Exception as e:
         logger.warning("REA proxy not available: %s", e)
 
     # 3. Founder's servers in src/mcp
     mcp_dir = Path(__file__).resolve().parents[4] / "src" / "mcp"
+    has_node = shutil.which("node") is not None
     if mcp_dir.exists():
         server_dirs = [
             "cagatay_mcp_server",
@@ -301,18 +304,35 @@ def build_proxied_servers() -> list[tuple[str, FastMCP]]:
             sdir = mcp_dir / sdir_name
             if not sdir.exists():
                 continue
+            stdio_cfg: StdioMCPServer | None = None
             py_entry = sdir / "server.py"
+            node_server_entry = sdir / "server" / "index.js"
             if py_entry.exists():
+                stdio_cfg = StdioMCPServer(
+                    command=sys.executable,
+                    args=[str(py_entry.resolve())],
+                    cwd=str(sdir),
+                    keep_alive=False,
+                )
+            elif has_node and node_server_entry.exists() and (sdir / "server" / "node_modules").exists():
+                stdio_cfg = StdioMCPServer(
+                    command="node",
+                    args=[str(node_server_entry.resolve())],
+                    cwd=str(sdir),
+                    keep_alive=False,
+                )
+            if stdio_cfg is not None:
                 try:
-                    cfg = MCPConfig(
-                        mcpServers={
-                            sdir_name: StdioMCPServer(
-                                command=sys.executable,
-                                args=[str(py_entry.resolve())],
-                            )
-                        }
+                    slug = sdir_name.replace("-", "_").replace(".", "_")
+                    cfg = MCPConfig(mcpServers={slug: stdio_cfg})
+                    stdio_proxy = create_proxy(cfg, mode="auto")
+                    stdio_proxy.add_middleware(
+                        ResponseCachingMiddleware(
+                            call_tool_settings=CallToolSettings(enabled=False),
+                            max_item_size=100 * 1024 * 1024,
+                        )
                     )
-                    proxies.append((sdir_name, create_proxy(cfg)))
+                    proxies.append((slug, stdio_proxy))
                 except Exception as e:
                     logger.warning("Failed to mount %s: %s", sdir_name, e)
 
@@ -321,11 +341,13 @@ def build_proxied_servers() -> list[tuple[str, FastMCP]]:
 
 def build_operations(
     *,
+    composition: OperationsComposition,
     max_tool_calls: int | None = DEFAULT_MAX_TOOL_CALLS,
     mask_error_details: bool | None = None,
 ) -> FastMCP:
     """All Strands tools, Agent Skills resources/prompts, and FastMCPApp workspaces, discoverable through native CodeMode."""
     operations = FastMCP("Strands operations", mask_error_details=mask_error_details)
+    operations.add_middleware(ApprovalGate())
     register_catalog_on_operations(operations)
     _register_skill_and_orchestration_prompts(operations)
     _register_completion_handler(operations)
@@ -340,53 +362,7 @@ def build_operations(
     for domain_app in ALL_APPS:
         operations.add_provider(domain_app)
 
-    operations.mount(build_ui_server())
-
-    # Add native FastMCP 4.1.0 interactive App providers (Approval, Choice, FileUpload with no artificial size/TTL limits)
-    operations.add_provider(Approval())
-    operations.add_provider(Choice())
-    operations.add_provider(
-        FileUpload(
-            max_file_size=1024 * 1024 * 1024,
-            max_total_size=None,
-            file_ttl_seconds=None,
-        )
-    )
-
     register_task_tools(operations)
-
-    # Mount all 14 domain sub-servers (`gov`, `devops`, `sec`, `device`, `research`, `bio`, `care`,
-    # `work`, `art`, `fin`, `omni`, `data`, `store`, `mem`) with FastMCP Namespace transforms
-    composition = OperationsComposition(
-        max_tool_calls=max_tool_calls,
-        mask_error_details=mask_error_details,
-        attach_skill_providers=False,
-    )
-    for ns, sub in composition.sub_servers.items():
-        operations.mount(sub, namespace=ns)
-
-    main_orchestrator = MainOrchestrator(composition=composition)
-
-    @operations.tool(
-        name="route_and_orchestrate_domains",
-        description=(
-            "Route a task prompt through the Strands Decider System-1 router across all 14 domains "
-            "and optionally execute the resulting multi-domain Strands GraphBuilder + A2AAgent workflow."
-        ),
-        tags={"orchestration", "moo", "decider", "a2a", "graph"},
-    )
-    async def route_and_orchestrate_domains(
-        task: str,
-        execute: bool = True,
-    ) -> dict[str, object]:
-        plan = await main_orchestrator.route_and_plan(task)
-        if not execute:
-            return plan.model_dump()
-        res = await main_orchestrator.execute_plan(plan, operations=operations)
-        return {
-            "plan": plan.model_dump(),
-            "execution_results": res,
-        }
 
     # Expose MCP resources (`skill://*/SKILL.md`, `skill://*/_manifest`, `skill://*/*`) and prompts as tools inside CodeMode
     operations.add_transform(ResourcesAsTools(operations))
@@ -424,10 +400,11 @@ def build_operations(
         CodeMode(
             discovery_tools=[GetTags(name="get_tags"), Search(), GetSchemas()],
             max_tool_calls=max_tool_calls,
-            sandbox_provider=MontySandboxProvider(limits=None),
+            sandbox_provider=MontySandboxProvider(),
             execute_description=EXECUTE_DESCRIPTION,
         )
     )
+    register_codemode_gateway(operations, operations, is_default=True)
     return operations
 
 
@@ -437,8 +414,13 @@ def build_server(
     tasks: TasksExtension | None = None,
     max_tool_calls: int | None = DEFAULT_MAX_TOOL_CALLS,
     mask_error_details: bool | None = None,
+    model_factory: Callable[[], Model] | None = None,
 ) -> FastMCP:
-    """Build the model-facing server: `get_tags`, `search`, `get_schema`, `execute`, `generate_prefab_ui`."""
+    """Build the model-facing server: `get_tags`, `search`, `get_schema`, `execute`, `generate_prefab_ui`.
+
+    `model_factory` builds the model the server's agents run on (formation nodes and fixtures).
+    Each call returns a fresh instance. `None` leaves the SDK default.
+    """
     prepare_prefab_sandbox_env()
     server = FastMCP(
         SERVER_NAME,
@@ -447,7 +429,7 @@ def build_server(
         providers=[GenerativeUI()],
         mask_error_details=mask_error_details,
         cache_ttl=300,
-        cache_scope="public",
+        cache_scope="private",
     )
 
     # Register root Money Approval Gate middleware (CAT-115) + FastMCP 4.1.0 performance/connection middlewares
@@ -472,7 +454,14 @@ def build_server(
         proxied_names = [ns for ns, _ in build_proxied_servers()]
         return JSONResponse({"status": "ready", "mounted_proxies": proxied_names})
 
-    root_moo = MainOrchestrator()
+    composition = OperationsComposition(
+        max_tool_calls=max_tool_calls,
+        mask_error_details=mask_error_details,
+        load_mcp_proxies=True,
+        attach_skill_providers=True,
+        model_factory=model_factory,
+    )
+    fleet = MainOrchestrator(composition=composition)
 
     @server.custom_route("/v1/moo/route", methods=["POST"])
     async def moo_route(request: Request) -> JSONResponse:
@@ -482,27 +471,27 @@ def build_server(
             if isinstance(body, Mapping)
             else ""
         )
-        plan = await root_moo.route_and_plan(task_str)
+        plan = await fleet.route_and_plan(task_str)
         return JSONResponse(plan.model_dump())
 
-    @server.custom_route("/v1/moo/execute", methods=["POST"])
-    async def moo_execute(request: Request) -> JSONResponse:
-        body: object = await request.json()
-        task_str = (
-            str(cast(Mapping[str, object], body).get("task", ""))
-            if isinstance(body, Mapping)
-            else ""
+    # `prompt_MoO`: the main agent's one way to put the 14-domain Mixture of Orchestrators to work.
+    # Each domain orchestrator receives its own domain-scoped FastMCP CodeMode meta-tools
+    # (`get_tags`, `search`, `get_schema`, `execute`) inside its own MCP server (`domain_server.py`),
+    # NOT on this root server — so the host agent only ever sees `prompt_MoO` + Prefab UI tools.
+    server.add_provider(
+        build_moo_app(
+            PromptMoO(
+                router=fleet.router,
+                orchestrators=fleet.domain_orchestrators,
+                model_factory=model_factory,
+            )
         )
-        plan = await root_moo.route_and_plan(task_str)
-        res = await root_moo.execute_plan(plan)
-        return JSONResponse({"plan": plan.model_dump(), "execution_results": res})
+    )
+
+    prefab_skill_dir = SKILLS_DIR / "prefab-design-system"
+    if prefab_skill_dir.is_dir():
+        server.add_provider(SkillProvider(skill_path=prefab_skill_dir))
 
     server.add_extension(tasks if tasks is not None else build_tasks_extension())
     server.mount(build_ui_server())
-    server.mount(
-        build_operations(
-            max_tool_calls=max_tool_calls,
-            mask_error_details=mask_error_details,
-        )
-    )
     return server

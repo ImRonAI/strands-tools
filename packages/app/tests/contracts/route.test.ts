@@ -15,7 +15,7 @@ import {
   type Connection,
 } from "../../src/mcp/client.js";
 import {
-  createExecuteModel,
+  createPrefabModel,
   createFailingModel,
   createTextModel,
 } from "../fixtures/route-model.js";
@@ -123,13 +123,13 @@ test("POST /api/chat rejects a missing prompt", async () => {
   expect(response.status).toBe(400);
 });
 
-test("POST /api/chat streams execute UI data and closes its MCP client", async () => {
+test("POST /api/chat streams generative UI data and closes its MCP client", async () => {
   // Given
   const connection: Connection = {
-    url: process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl"),
-    token: process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken"),
+    url: process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl"),
+    token: process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken"),
   };
-  const model = createExecuteModel();
+  const model = createPrefabModel();
   let closed = false;
   const deps = {
     createModel: () => model,
@@ -141,11 +141,11 @@ test("POST /api/chat streams execute UI data and closes its MCP client", async (
   };
 
   // When
-  const response = await postChat(deps, { prompt: "Open the numbers workspace." });
+  const response = await postChat(deps, { prompt: "Render the exact fixture." });
 
   // Then
   expect(response.status).toBe(200);
-  expect(response.body).toContain('"toolName":"execute"');
+  expect(response.body).toContain('"toolName":"generate_prefab_ui"');
   expect(response.body).toContain('"$prefab"');
   await vi.waitFor(() => expect(closed).toBe(true));
 });
@@ -153,8 +153,8 @@ test("POST /api/chat streams execute UI data and closes its MCP client", async (
 test("POST /api/chat closes the MCP client when model streaming fails", async () => {
   // Given
   const connection: Connection = {
-    url: process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl"),
-    token: process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken"),
+    url: process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl"),
+    token: process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken"),
   };
   let closeCount = 0;
   const deps = {
@@ -178,8 +178,8 @@ test("POST /api/chat closes the MCP client when model streaming fails", async ()
 test("POST /api/chat creates and closes one MCP client per request", async () => {
   // Given
   const connection: Connection = {
-    url: process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl"),
-    token: process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken"),
+    url: process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl"),
+    token: process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken"),
   };
   let createCount = 0;
   let closeCount = 0;

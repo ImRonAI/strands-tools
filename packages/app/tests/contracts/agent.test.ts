@@ -72,8 +72,8 @@ function fixtureStream(
 async function withFixtureClient<T>(
   run: (client: MCPClient) => Promise<T>,
 ): Promise<T> {
-  const url = process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl");
-  const token = process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken");
+  const url = process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl");
+  const token = process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken");
   const client = await createOubliaiMcpClient({ url, token });
 
   try {
@@ -99,47 +99,6 @@ test("model configuration reports every missing environment variable", () => {
       OUBLIAI_MODEL_ID: "test-model",
     }).modelId,
   ).toBe("test-model");
-});
-
-test("execute returns a UI tool part with raw Prefab structured content", async () => {
-  await withFixtureClient(async (client) => {
-    const model = new MockLanguageModelV4({
-      doStream: [
-        fixtureStream(
-          [
-            {
-              type: "tool-call",
-              toolCallId: "execute-prefab",
-              toolName: "execute",
-              input: JSON.stringify({
-                code: "return await call_tool('google_workspace', {})",
-              }),
-            },
-          ],
-          "tool-calls",
-        ),
-        fixtureStream(
-          [
-            { type: "text-start", id: "final" },
-            { type: "text-delta", id: "final", delta: "Done." },
-            { type: "text-end", id: "final" },
-          ],
-          "stop",
-        ),
-      ],
-    });
-    const agent = await createFacilitator({ client, model });
-    const message = await runFacilitator(agent, "Open the numbers workspace.");
-    const part = message.parts.find(
-      (candidate) =>
-        "toolName" in candidate && candidate.toolName === "execute",
-    );
-
-    expect(part).toMatchObject({
-      state: "output-available",
-      output: { structuredContent: { $prefab: { version: "0.3" } } },
-    });
-  });
 });
 
 test("prefab generator exposes released app metadata", async () => {

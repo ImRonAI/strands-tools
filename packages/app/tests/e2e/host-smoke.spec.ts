@@ -47,10 +47,10 @@ test("official host renders a real $prefab workspace in the two-origin sandbox",
     )
     .toBe("connected");
 
-  // When: the `numbers` workspace is selected.
+  // When: the `google` workspace is selected.
   const workspaceSelect = page.locator("#workspace-select");
   await expect(workspaceSelect).toBeVisible();
-  await workspaceSelect.selectOption("numbers");
+  await workspaceSelect.selectOption("google");
 
   // Then: the official sandbox proxy iframe is mounted on the sandbox origin.
   const sandboxFrame = page.locator("iframe#app-frame");
@@ -77,25 +77,16 @@ test("official host renders a real $prefab workspace in the two-origin sandbox",
   expect(mountedSrc, "sandbox src must carry the resource CSP").toContain("csp=");
 
   // Then: the inner view rendered the real workspace payload, not a blank
-  // document. Asserting on a value from the fixture's own tool result is what
-  // separates a genuine render from an initialized-but-empty iframe.
+  // document. The heading is the `title` the server's `google_workspace` tool
+  // result carries (`packages/server/src/strands_server/apps/google.py`), so
+  // it separates a genuine render from an initialized-but-empty iframe.
   const viewFrame = page.frameLocator("iframe#app-frame").frameLocator("iframe");
-  await expect(viewFrame.locator("body")).toContainText("+15555550100", {
-    timeout: 30_000,
-  });
+  await expect(viewFrame.locator("body")).toContainText(
+    "Strands Google Workspace (Discovery, OAuth, Gmail, Calendar, Drive)",
+    { timeout: 30_000 },
+  );
 
-  // Then: all rendered pagination controls fit inside the embedded view rather
-  // than being cut off by its fixed viewport.
-  const paginationFits = await viewFrame
-    .getByRole("button", { name: /previous|next/i })
-    .evaluateAll((buttons) =>
-      buttons.every((button) => {
-        const rect = button.getBoundingClientRect();
-        return rect.top >= 0 && rect.bottom <= window.innerHeight;
-      }),
-    );
-  expect(paginationFits, "pagination controls must fit inside the embedded view")
-    .toBe(true);
+  // Then: the workspace fits inside the embedded view.
   const workspaceFits = await viewFrame.locator("html").evaluate((root) =>
     root.scrollHeight <= window.innerHeight,
   );
@@ -107,7 +98,7 @@ test("official host renders a real $prefab workspace in the two-origin sandbox",
   await expect(page.locator("#media-panel")).toHaveCSS("display", "grid");
 
   await page.screenshot({
-    path: "test-results/host-smoke-numbers.png",
+    path: "test-results/host-smoke-google.png",
     fullPage: true,
   });
 

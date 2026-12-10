@@ -24,14 +24,16 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-const HOST_PORT = parseInt(process.env.HOST_PORT || "8080", 10);
-const SANDBOX_PORT = parseInt(process.env.SANDBOX_PORT || "8081", 10);
+// oubliai: `process.env[...]` and `req.query[...]` use bracket access throughout this file;
+// `noPropertyAccessFromIndexSignature` requires it. The reference uses dot access.
+const HOST_PORT = parseInt(process.env["HOST_PORT"] || "8080", 10);
+const SANDBOX_PORT = parseInt(process.env["SANDBOX_PORT"] || "8081", 10);
 // oubliai: the two origins are served from sibling build directories
 // (`dist/host`, `dist/sandbox`) because this file is bundled to `dist/serve.js`.
 const HOST_DIRECTORY = join(__dirname, "host");
 const SANDBOX_DIRECTORY = join(__dirname, "sandbox");
-const SERVERS: string[] = process.env.SERVERS
-  ? JSON.parse(process.env.SERVERS)
+const SERVERS: string[] = process.env["SERVERS"]
+  ? JSON.parse(process.env["SERVERS"])
   : ["http://localhost:3001/mcp"];
 
 // ============ Host Server (port 8080) ============
@@ -72,11 +74,11 @@ hostApp.get("/healthz", (_req, res) => {
 // user's trusted backend owns the token; it is exposed to the page only when
 // `OUBLIAI_DEV_CONNECTION=1`, and this endpoint 404s otherwise.
 hostApp.get("/api/connection", (_req, res) => {
-  const mcpUrl = process.env.OUBLIAI_MCP_URL;
-  const userToken = process.env.OUBLIAI_USER_TOKEN;
+  const mcpUrl = process.env["OUBLIAI_MCP_URL"];
+  const userToken = process.env["OUBLIAI_USER_TOKEN"];
   if (
-    process.env.NODE_ENV === "production" ||
-    process.env.OUBLIAI_DEV_CONNECTION !== "1" ||
+    process.env["NODE_ENV"] === "production" ||
+    process.env["OUBLIAI_DEV_CONNECTION"] !== "1" ||
     !mcpUrl ||
     !userToken
   ) {
@@ -147,9 +149,9 @@ function buildCspHeader(csp?: McpUiResourceCsp): string {
 sandboxApp.get(["/", "/sandbox.html"], (req, res) => {
   // Parse CSP config from query param: ?csp=<url-encoded-json>
   let cspConfig: McpUiResourceCsp | undefined;
-  if (typeof req.query.csp === "string") {
+  if (typeof req.query["csp"] === "string") {
     try {
-      cspConfig = JSON.parse(req.query.csp);
+      cspConfig = JSON.parse(req.query["csp"]);
     } catch (e) {
       console.warn("[Sandbox] Invalid CSP query param:", e);
     }

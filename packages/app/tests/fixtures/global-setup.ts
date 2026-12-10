@@ -88,8 +88,8 @@ export default async function globalSetup(project: TestProject): Promise<() => P
 
   project.provide("mcpUrl", url);
   project.provide("e2eToken", FIXTURE_TOKEN);
-  process.env.OUBLIAI_TEST_MCP_URL = url;
-  process.env.OUBLIAI_TEST_TOKEN = FIXTURE_TOKEN;
+  process.env["OUBLIAI_TEST_MCP_URL"] = url;
+  process.env["OUBLIAI_TEST_TOKEN"] = FIXTURE_TOKEN;
 
   return async () => {
     child.kill("SIGTERM");

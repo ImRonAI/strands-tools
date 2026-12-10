@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sys
+import time
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import TypeGuard, cast
@@ -20,9 +23,12 @@ for pkg_src in (
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import ClientTransport
+from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.utilities.tests import asgi_client
 from fastmcp_tasks import TasksExtension
+
+from model_under_test import model_under_test
 
 from strands_client import list_model_visible_tools
 from strands_server import build_server
@@ -30,6 +36,7 @@ from strands_server.catalog_loader import (
     EXCLUDED_STRANDS_PACK_GOOGLE_MODULES,
     load_all_strands_tools,
 )
+from strands_server.domain_registry import DOMAINS
 
 
 def _is_str_mapping(val: object) -> TypeGuard[Mapping[str, object]]:
@@ -43,6 +50,7 @@ def server_instance() -> FastMCP:
             tokens={"test-token": {"client_id": "pytest", "scopes": []}}
         ),
         tasks=TasksExtension(url="memory://"),
+        model_factory=model_under_test,
     )
 
 
@@ -115,15 +123,15 @@ def test_native_catalog_loads_required_capabilities_and_suites() -> None:
     zero_tools = [n for n in tool_names if n.startswith("zero_")]
     assert len(zero_tools) == 20
 
-    # 7. Strands UTCP
-    for name in (
+    # 7. Strands UTCP (`UtcpToolAdapter` is a native `ToolProvider`, not custom `@tool` wrappers)
+    for removed_utcp_wrapper in (
         "utcp",
         "utcp_register_manual",
         "utcp_list_tools",
         "utcp_search_tools",
         "utcp_call_tool",
     ):
-        assert name in tool_names, f"Missing UTCP tool: {name}"
+        assert removed_utcp_wrapper not in tool_names, f"Custom UTCP wrapper should be removed: {removed_utcp_wrapper}"
 
     # 8. Strands Harness SDK (`create_harness`, `web_search`)
     assert "create_harness" in tool_names
@@ -133,38 +141,85 @@ def test_native_catalog_loads_required_capabilities_and_suites() -> None:
     assert "search_docs" in tool_names
     assert "fetch_doc" in tool_names
 
-    # 10. Strands Agent Skills (`skill`, `use_skill`, `configure_skill_tools`, `list_available_skills`)
+    # 10. Strands Agent Skills (`skill`, `use_skill`, `list_available_skills`)
     for name in (
         "skill",
         "use_skill",
-        "configure_skill_tools",
         "list_available_skills",
     ):
         assert name in tool_names, f"Missing Agent Skills tool: {name}"
+    assert "configure_skill_tools" not in tool_names
 
     # 11. Strands CCXT & Strands Inspect
     assert "use_ccxt" in tool_names
     assert "inspect_tool" in tool_names
 
 
-async def test_model_visible_tools_are_only_five_and_exclude_capabilities(
+async def test_model_visible_tools_are_prompt_moo_and_generative_ui(
     mcp_client: Client[ClientTransport],
 ) -> None:
     tools = await list_model_visible_tools(mcp_client)
-    visible_names = [t.name for t in tools]
+    visible_names = sorted(t.name for t in tools)
     assert visible_names == [
-        "execute",
+        "choose",
+        "file_manager",
         "generate_prefab_ui",
-        "get_schema",
-        "get_tags",
-        "search",
+        "list_files",
+        "prompt_MoO",
+        "read_file",
+        "request_approval",
+        "search_prefab_components",
+        "show_comparison",
+        "show_comparison_profiles",
+        "show_places",
+        "show_places_map",
+        "show_weather",
     ]
+    # The meta tools and the catalog capabilities are not offered to the main agent.
+    for hidden in ("execute", "search", "get_schema", "get_tags", "care_execute", "moo_approve_plan"):
+        assert hidden not in visible_names
     for cap in ("create_harness", "use_skill", "graph", "workflow", "swarm"):
         assert cap not in visible_names
 
     tags_res = await mcp_client.call_tool("get_tags", {"detail": "brief"})
     assert not tags_res.is_error
     assert "strands" in str(tags_res.content)
+
+
+async def test_each_domain_is_its_own_namespace_with_its_own_meta_tools(
+    mcp_client: Client[ClientTransport],
+) -> None:
+    """Each MoO domain is its own MCP server space (`mount(namespace=...)` + per-domain CodeMode).
+
+    https://gofastmcp.com/docs/servers/composition.md#namespacing
+    """
+    tool_names = {t.name for t in await mcp_client.list_tools()}
+    for domain in DOMAINS:
+        for meta_tool in ("get_tags", "search", "get_schema", "execute"):
+            assert f"{domain}_{meta_tool}" in tool_names, f"Missing {domain}_{meta_tool}"
+
+    # Discovery stays inside the namespace: `version_fixture` is registered on `gov` only.
+    gov_found = await mcp_client.call_tool("gov_search", {"query": "version fixture"})
+    assert not gov_found.is_error
+    assert "version_fixture" in str(gov_found.content)
+    fin_found = await mcp_client.call_tool("fin_search", {"query": "version fixture"})
+    assert not fin_found.is_error
+    assert "version_fixture" not in str(fin_found.content)
+
+    # `execute` runs the namespace's own tools by their plain names.
+    ran = await mcp_client.call_tool(
+        "gov_execute",
+        {"code": "return await call_tool('list_domain_inventory', {})"},
+    )
+    assert not ran.is_error
+    assert '"domain":"gov"' in str(ran.content)
+
+    # A namespace cannot reach a tool that belongs to another namespace.
+    with pytest.raises(ToolError, match="Unknown tool: version_fixture"):
+        await mcp_client.call_tool(
+            "fin_execute",
+            {"code": "return await call_tool('version_fixture', {'action': 'list'})"},
+        )
 
 
 async def test_all_tools_have_rich_parameter_schemas_via_get_schema(
@@ -222,58 +277,43 @@ async def test_search_and_get_schema_discover_all_five_capabilities(
         assert cap_name in str(schema_res.content)
 
 
-async def test_regression_use_skill_and_create_harness_graph_nodes_execute_end_to_end(
+async def test_graph_tool_runs_a_formation_end_to_end_over_mcp(
     mcp_client: Client[ClientTransport],
 ) -> None:
-    """Regression test: on the MCP path (`execute`), a graph node using `use_skill` and a graph node
-    using a `create_harness` agent both resolve and execute end-to-end without raising
-    `Unknown or unresolvable tool 'use_skill'`.
-    """
+    """The `graph` tool, called through `execute`, equips every node with CodeMode meta tools and runs on the real model."""
+    schema_res = await mcp_client.call_tool("get_schema", {"tools": ["graph"], "detail": "detailed"})
+    assert not schema_res.is_error
+    graph_schema_text = "".join(str(getattr(block, "text", "")) for block in schema_res.content)
+    assert '"mcp_servers"' not in graph_schema_text
+
     code = """
-harness_info = await call_tool('create_harness', {
-    'name': 'harness_reviewer',
-    'instructions': 'Review and summarize the skill output.',
-    'model': 'stub',
-    'include_default_tools': False,
-})
-created = await call_tool('graph', {
-    'action': 'create',
-    'graph_id': 'mcp_skill_and_harness_graph',
-    'topology': {
+frames = await call_tool('graph', {
+    'task': 'Add 4217 and 1893 and report the sum.',
+    'formation': {
         'nodes': [
             {
-                'id': 'skill_worker',
-                'type': 'use_skill',
-                'skill': 'file-processing',
-                'model_id': 'stub',
+                'id': 'adder',
+                'instructions': 'Inspect the schema of calculator with get_schema(tools=["calculator"], detail="detailed"), then run calculator inside execute to compute 4217 + 1893. State the numeric result.',
             },
             {
-                'id': 'harness_reviewer',
-                'type': 'create_harness',
-                'agent': 'harness_reviewer',
-                'model_id': 'stub',
+                'id': 'reviewer',
+                'instructions': 'Repeat the number you were given in one sentence without calling tools.',
             },
         ],
-        'edges': [['skill_worker', 'harness_reviewer']],
-        'entry_point': 'skill_worker',
+        'edges': [{'from': 'adder', 'to': 'reviewer'}],
     },
 })
-executed = await call_tool('graph', {
-    'action': 'execute',
-    'graph_id': 'mcp_skill_and_harness_graph',
-    'task': 'Extract metadata from sample report and review.',
-})
-return {'harness': harness_info, 'created': created, 'executed': executed}
+return frames
 """
     res = await mcp_client.call_tool("execute", {"code": code})
     assert not res.is_error
-    sc = res.structured_content or {}
-    payload_obj: object = sc.get("result", sc)
-    text_repr = json.dumps(payload_obj)
-    assert "Unknown or unresolvable tool" not in text_repr
-    assert "skill_worker" in text_repr
-    assert "harness_reviewer" in text_repr
-    assert "Completed with tool result" in text_repr
+    # The tool streams frames; over MCP they arrive together as one JSON list in the text content.
+    text_repr = "".join(str(getattr(block, "text", "")) for block in res.content)
+    assert "graph_topology" in text_repr
+    assert "multiagent_node_start" in text_repr
+    assert "Formation status: completed" in text_repr
+    assert "Execution order: adder -> reviewer" in text_repr.replace("\\u003e", ">")
+    assert "6110" in text_repr.replace(",", "")
 
 
 async def test_pattern_2_and_pattern_3_agent_skills_with_tool_assignment(
@@ -286,29 +326,31 @@ async def test_pattern_2_and_pattern_3_agent_skills_with_tool_assignment(
     assert not p2_res.is_error
     assert "file-processing" in str(p2_res.structured_content)
 
-    p3_cfg = await mcp_client.call_tool(
+    schema_res = await mcp_client.call_tool(
+        "get_schema",
+        {"tools": ["use_skill"], "detail": "detailed"},
+    )
+    assert not schema_res.is_error
+    schema_text = "".join(str(getattr(b, "text", "")) for b in schema_res.content)
+    assert "assigned_tools" not in schema_text
+
+    p3_res = await mcp_client.call_tool(
         "execute",
         {
             "code": (
-                "c1 = await call_tool('configure_skill_tools', "
-                "{'action': 'set_global', 'tool_names': ['calculator', 'current_time', 'use_ccxt', 'inspect_tool']})\n"
-                "c2 = await call_tool('configure_skill_tools', "
-                "{'action': 'assign_skill', 'skill_name': 'file-processing', 'tool_names': ['file_read', 'file_write']})\n"
-                "c3 = await call_tool('configure_skill_tools', {'action': 'list_assignable'})\n"
-                "return {'global': c1, 'per_skill': c2, 'assignable': c3}"
+                "return await call_tool('use_skill', {\n"
+                "    'skill_name': 'file-processing',\n"
+                "    'request': 'Without running scripts, reply in one short sentence naming file-processing.',\n"
+                "})"
             )
         },
     )
-    assert not p3_cfg.is_error
-    sc = p3_cfg.structured_content or {}
-    payload: object = sc.get("result", sc)
-    assert _is_str_mapping(payload)
-    assert "calculator" in str(payload.get("global"))
-    assert "file_read" in str(payload.get("per_skill"))
-    assignable = payload.get("assignable")
-    assert _is_str_mapping(assignable)
-    reg_count = assignable.get("registered_tool_count", 0)
-    assert isinstance(reg_count, int) and reg_count >= 150
+    assert not p3_res.is_error
+    p3_text = json.dumps(p3_res.structured_content or {}) + "".join(
+        str(getattr(b, "text", "")) for b in p3_res.content
+    )
+    for meta_name in ("get_tags", "search", "get_schema", "execute"):
+        assert meta_name in p3_text, f"use_skill subagent missing meta tool {meta_name}: {p3_text}"
 
 
 async def test_skill_subdirectories_references_scripts_assets_and_resources() -> None:
@@ -375,7 +417,6 @@ async def test_all_14_domain_workspaces_return_prefab_0_3(
         "ccxt",
         "inspect",
         "ecosystem",
-        "api_keys",
     )
     for domain in domains:
         res = await mcp_client.call_tool(
@@ -389,89 +430,31 @@ async def test_all_14_domain_workspaces_return_prefab_0_3(
         assert prefab_meta.get("version") == "0.3", f"Workspace {domain} missing $prefab 0.3"
 
 
-async def test_byok_3_column_api_key_manager_and_zero_agent_secret_exposure(
+async def test_environment_tool_never_exposes_secret_values_to_the_agent(
     mcp_client: Client[ClientTransport],
 ) -> None:
-    """Verify the 3-column BYOK API Key Manager MCP App (`api_key_manager`) renders all 11 providers,
-    opens official consoles in a new tab (`target='_blank'` + `openLink`), allows multiple keys per provider,
-    and ensures the agent NEVER sees raw API key values via `environment` or `byok_list_configured_keys`.
-    """
-    from strands_harness.api_keys import (
-        PROVIDER_CONSOLE_SPECS,
-        add_provider_api_key,
-        clear_provider_api_keys,
-    )
-
-    ns = "mcp_contract_byok"
-    clear_provider_api_keys(namespace=ns)
-    secret_g1 = "AIzaSy-SUPER-SECRET-GOOGLE-KEY-ONE"
-    secret_g2 = "AIzaSy-SUPER-SECRET-GOOGLE-KEY-TWO"
-
-    add_provider_api_key(
-        provider="google",
-        api_key=secret_g1,
-        label="marketing_gemini",
-        project="marketing_q4",
-        model_id="google/gemini-4-argon",
-        assigned_agents=["marketing_agent"],
-        namespace=ns,
-    )
-    add_provider_api_key(
-        provider="google",
-        api_key=secret_g2,
-        label="fast_flash_key",
-        project="realtime_chat",
-        model_id="google/gemini-3.8-flash",
-        assigned_agents=["chat_agent"],
-        namespace=ns,
-    )
-
-    # 1. Verify `byok_add_api_key` is app-only (`visibility=["app"]`) and NOT exposed to the LLM agent
-    search_add = await mcp_client.call_tool("search", {"query": "byok_add_api_key"})
-    assert "byok_add_api_key" not in str(search_add.content)
-
-    # 2. Verify `api_key_manager` renders the 3-column Table with all 11 providers and new-tab console links
-    ui_res = await mcp_client.call_tool(
-        "execute",
-        {"code": f"return await call_tool('api_key_manager', {{'namespace': {ns!r}}})"},
-    )
-    assert not ui_res.is_error
-    sc = ui_res.structured_content or {}
-    prefab_meta = sc.get("$prefab")
-    assert _is_str_mapping(prefab_meta)
-    assert prefab_meta.get("version") == "0.3"
-
-    serialized_ui = json.dumps(sc)
-    assert secret_g1 not in serialized_ui
-    assert secret_g2 not in serialized_ui
-    assert '"type": "Table"' in serialized_ui
-    assert '"target": "_blank"' in serialized_ui
-    assert '"action": "openLink"' in serialized_ui
-    assert '"inputType": "password"' in serialized_ui
-    for spec in PROVIDER_CONSOLE_SPECS.values():
-        assert spec["display_name"] in serialized_ui
-        assert spec["console_url"] in serialized_ui
-
-    # 3. Verify neither `byok_list_configured_keys` nor `environment` ever exposes secret values to the agent
-    inspect_res = await mcp_client.call_tool(
-        "execute",
-        {
-            "code": (
-                f"byok_info = await call_tool('byok_list_configured_keys', {{'provider': 'google', 'namespace': {ns!r}}})\n"
-                "env_get = await call_tool('environment', {'action': 'get', 'name': 'GEMINI_API_KEY', 'masked': False})\n"
-                "env_list = await call_tool('environment', {'action': 'list', 'prefix': 'GEMINI_API_KEY', 'masked': False})\n"
-                "return {'byok': byok_info, 'env_get': env_get, 'env_list': env_list}"
-            )
-        },
-    )
+    """`environment` get/list through `execute` returns `[REDACTED]`, never the value."""
+    name = "STRANDS_CONTRACT_TEST_SECRET"
+    secret = "sk-contract-SUPER-SECRET-DO-NOT-LEAK-11223344"
+    os.environ[name] = secret
+    try:
+        inspect_res = await mcp_client.call_tool(
+            "execute",
+            {
+                "code": (
+                    f"env_get = await call_tool('environment', {{'action': 'get', 'name': {name!r}, 'masked': False}})\n"
+                    f"env_list = await call_tool('environment', {{'action': 'list', 'prefix': {name!r}, 'masked': False}})\n"
+                    "return {'env_get': env_get, 'env_list': env_list}"
+                )
+            },
+        )
+    finally:
+        del os.environ[name]
     assert not inspect_res.is_error
     inspect_json = json.dumps(inspect_res.structured_content)
-    assert secret_g1 not in inspect_json
-    assert secret_g2 not in inspect_json
+    assert secret not in inspect_json
+    assert "11223344" not in inspect_json
     assert "[REDACTED]" in inspect_json
-    assert "marketing_q4" in inspect_json
-    assert "realtime_chat" in inspect_json
-    clear_provider_api_keys(namespace=ns)
 
 
 async def test_auth_status_and_credentials_configuration(
@@ -555,7 +538,7 @@ async def test_interactive_apps_and_unbounded_code_mode_limits(
         assert app_tool in schema_text
 
     # Verify > 25 tool calls in a single `execute` script succeed (no 25-call cap)
-    # and `configure_skill_tools(action='list_assignable')` returns all registered tools without [:100] slicing
+    # and `list_available_skills` returns the full catalog without slicing
     many_calls_res = await mcp_client.call_tool(
         "execute",
         {
@@ -564,9 +547,9 @@ async def test_interactive_apps_and_unbounded_code_mode_limits(
                 "for i in range(30):\n"
                 "    r = await call_tool('calculator', {'expression': f'{i} + 1'})\n"
                 "    results.append(r)\n"
-                "assignable = await call_tool('configure_skill_tools', {'action': 'list_assignable'})\n"
+                "all_skills = await call_tool('list_available_skills', {})\n"
                 "skills_info = await call_tool('list_available_skills', {'query': 'file-processing'})\n"
-                "return {'call_count': len(results), 'assignable': assignable, 'skills_info': skills_info}"
+                "return {'call_count': len(results), 'all_skills': all_skills, 'skills_info': skills_info}"
             )
         },
     )
@@ -575,13 +558,13 @@ async def test_interactive_apps_and_unbounded_code_mode_limits(
     payload: object = sc.get("result", sc)
     assert _is_str_mapping(payload)
     assert payload.get("call_count") == 30
-    assignable = payload.get("assignable")
-    assert _is_str_mapping(assignable)
-    sample_list = assignable.get("sample_assignable_tools")
-    total_count = assignable.get("total_assignable_tools")
-    assert isinstance(sample_list, list)
+    all_skills = payload.get("all_skills")
+    assert _is_str_mapping(all_skills)
+    skills_rows = all_skills.get("skills")
+    total_count = all_skills.get("count")
+    assert isinstance(skills_rows, list)
     assert isinstance(total_count, int) and total_count > 100
-    assert len(cast(list[object], sample_list)) == total_count
+    assert len(cast(list[object], skills_rows)) == total_count
 
     skills_info = payload.get("skills_info")
     assert _is_str_mapping(skills_info)
@@ -690,7 +673,10 @@ async def test_inject_and_deploy_agent_concurrent_multi_user_and_web_connector_m
         assert fastmcp_json_file.is_file()
 
         cfg_data = json.loads(agent_json_file.read_text(encoding="utf-8"))
-        assert cfg_data["instructions"] == f"You are the {region.upper()} regional brand strategist."
+        given = f"You are the {region.upper()} regional brand strategist."
+        # The instructions given come first; the server appends the CodeMode meta-tool protocol to every created agent.
+        assert cfg_data["instructions"].startswith(given)
+        assert "## CodeMode Meta-Tool Protocol" in cfg_data["instructions"]
         assert cfg_data["mcpServers"]["strands_tools"]["url"] == "https://mcp.strands.example.com/mcp/"
 
         # Verify zero hardcoded host paths in generated agent.py
@@ -700,7 +686,8 @@ async def test_inject_and_deploy_agent_concurrent_multi_user_and_web_connector_m
         # Verify server-side namespace isolation preserved each region's distinct config
         stored_cfg = get_agent_config("brand_strategist", namespace=region)
         assert stored_cfg is not None
-        assert stored_cfg["instructions"] == f"You are the {region.upper()} regional brand strategist."
+        assert str(stored_cfg["instructions"]).startswith(f"You are the {region.upper()} regional brand strategist.")
+        assert "## CodeMode Meta-Tool Protocol" in str(stored_cfg["instructions"])
 
     # 3. Overwrite guard (default overwrite=False must refuse to clobber existing files)
     us_dir = tmp_path / "laptops" / "us" / "my_project"
@@ -829,3 +816,254 @@ async def test_inject_and_deploy_agent_concurrent_multi_user_and_web_connector_m
     ]
 
 
+
+
+async def test_prompt_moo_returns_a_plan_that_only_the_view_can_approve(
+    mcp_client: Client[ClientTransport],
+) -> None:
+    """`prompt_MoO` over MCP on the real decision model and the real Prompt Agent.
+
+    The tool returns the plan as a Prefab view and waits. The approve, reject and revise tools
+    are app-only, so the model is not offered them. After a rejection nothing can run.
+    """
+    listed = {tool.name: tool for tool in await mcp_client.list_tools()}
+    assert cast(Mapping[str, object], (listed["prompt_MoO"].meta or {})["ui"])["visibility"] == ["model"]
+    for app_tool in ("moo_approve_plan", "moo_reject_plan", "moo_revise_plan"):
+        assert cast(Mapping[str, object], (listed[app_tool].meta or {})["ui"])["visibility"] == ["app"]
+    assert "route_and_orchestrate_domains" not in listed
+
+    started = await mcp_client.call_tool(
+        "prompt_MoO",
+        {
+            "prompt": (
+                "Review Medicare CMS coverage criteria for continuous glucose monitors for patient P-4019's prior "
+                "authorization. Read only: do not send, submit, post, write or change anything."
+            )
+        },
+    )
+    assert not started.is_error
+    sc = started.structured_content or {}
+    prefab_meta = sc.get("$prefab")
+    assert _is_str_mapping(prefab_meta)
+    assert prefab_meta.get("version") == "0.3"
+    state = sc.get("state")
+    assert _is_str_mapping(state)
+    assert state["status"] == "awaiting_approval"
+    assert state["approval"] == {"state": "approval-requested", "approved": None}
+    assert state["results"] == []
+    view_json = json.dumps(sc.get("view"))
+    for app_tool in ("moo_approve_plan", "moo_reject_plan", "moo_revise_plan"):
+        assert app_tool in view_json
+    summary = "".join(str(getattr(block, "text", "")) for block in started.content)
+    assert "Nothing has reached an orchestrator" in summary
+
+    run_id = str(state["run_id"])
+    rejected = await mcp_client.call_tool("moo_reject_plan", {"run_id": run_id})
+    assert not rejected.is_error
+    assert (rejected.structured_content or {})["status"] == "rejected"
+
+    with pytest.raises(ToolError, match="only a plan awaiting approval can be approved"):
+        await mcp_client.call_tool("moo_approve_plan", {"run_id": run_id})
+
+    review = await mcp_client.call_tool("prompt_MoO", {"run_id": run_id})
+    review_state = (review.structured_content or {}).get("state")
+    assert _is_str_mapping(review_state)
+    assert review_state["status"] == "rejected"
+    assert review_state["results"] == []
+
+
+async def test_llm_subagent_tools_hide_model_parameters_and_inherit_parent_model(
+    mcp_client: Client[ClientTransport],
+) -> None:
+    """Every LLM/subagent tool hides model selection parameters via FastMCP Tool Transformation
+    and runs on the calling parent session model (`mistral/zai-glm-5-3-flash`).
+    """
+    llm_tools = (
+        "create_harness",
+        "use_skill",
+        "use_agent",
+        "use_llm",
+        "think",
+        "swarm",
+        "workflow",
+        "graph",
+        "agent_graph",
+        "agent_from_config",
+        "inject_agent",
+        "deploy_agent",
+    )
+    hidden_keys = {
+        "model",
+        "model_id",
+        "model_provider",
+        "model_settings",
+        "agent",
+        "tool_context",
+        "tools",
+        "assigned_tools",
+        "extra_tools",
+    }
+
+    catalog = {t.name: t for t in load_all_strands_tools(force_reload=True)}
+    for tool_name in llm_tools:
+        props = catalog[tool_name].parameters.get("properties", {})
+        assert _is_str_mapping(props)
+        leaked = hidden_keys & set(props.keys())
+        assert not leaked, f"{tool_name} leaked hidden parameters: {leaked}"
+
+    for schema_tool in ("get_schema", "research_get_schema"):
+        schema_res = await mcp_client.call_tool(
+            schema_tool,
+            {
+                "tools": [
+                    "create_harness",
+                    "use_skill",
+                    "use_agent",
+                    "use_llm",
+                    "think",
+                    "swarm",
+                    "workflow",
+                ]
+            },
+        )
+        assert not schema_res.is_error
+        schema_text = "".join(str(getattr(b, "text", "")) for b in schema_res.content)
+        assert "model_provider" not in schema_text
+        assert "model_settings" not in schema_text
+        assert '"model"' not in schema_text
+        assert '"tools"' not in schema_text
+        assert "assigned_tools" not in schema_text
+
+    # Run subagent tools on `mistral/zai-glm-5-3-flash` without model IDs or tool assignments,
+    # verifying every subagent automatically receives the active CodeMode meta tools!
+    code = """
+ua = await call_tool('use_agent', {
+    'prompt': 'Call get_schema(tools=["list_domain_inventory"], detail="detailed"), then reply with AGENT_INHERITED and the parameter names of list_domain_inventory.',
+    'system_prompt': 'Use your CodeMode meta tools as instructed and reply concisely.',
+})
+ul = await call_tool('use_llm', {
+    'prompt': 'Reply with the exact token LLM_INHERITED without calling tools.',
+    'system_prompt': 'Reply concisely.',
+})
+th = await call_tool('think', {
+    'thought': 'What is 12 + 30? Reply briefly without calling tools.',
+    'cycle_count': 1,
+    'system_prompt': 'You are a concise math assistant.',
+})
+ch = await call_tool('create_harness', {
+    'name': 'inherited_model_probe',
+    'instructions': 'Reply concisely.',
+    'include_default_tools': False,
+    'task': 'Reply with the exact token HARNESS_INHERITED.',
+})
+sw = await call_tool('swarm', {
+    'task': 'Reply with the exact token SWARM_INHERITED.',
+    'agents': [{
+        'name': 'responder',
+        'system_prompt': 'Do not hand off and do not call tools. Reply immediately with SWARM_INHERITED.',
+        'model_provider': 'bedrock',
+        'model_settings': {'model_id': 'nonexistent-bedrock-model'},
+        'tools': ['nonexistent_tool'],
+    }],
+    'max_handoffs': 1,
+    'max_iterations': 2,
+})
+return {'ua': ua, 'ul': ul, 'th': th, 'ch': ch, 'sw': sw}
+"""
+    exec_res = await mcp_client.call_tool("research_execute", {"code": code})
+    assert not exec_res.is_error, f"Subagent inheritance run failed: {exec_res.content}"
+    sc = exec_res.structured_content or {}
+    payload: object = sc.get("result", sc)
+    assert _is_str_mapping(payload)
+    ch_payload = payload.get("ch")
+    assert _is_str_mapping(ch_payload)
+    ch_tools = ch_payload.get("tool_names", [])
+    assert isinstance(ch_tools, list)
+    for meta_name in ("get_tags", "search", "get_schema", "execute"):
+        assert meta_name in ch_tools, f"create_harness missing meta tool {meta_name}: {ch_tools}"
+
+    out_text = json.dumps(sc) + "".join(
+        str(getattr(b, "text", "")) for b in exec_res.content
+    )
+    assert "Unable to locate credentials" not in out_text
+    assert "is not a valid tool string" not in out_text
+    assert "AGENT_INHERITED" in out_text
+    assert "artifact_type" in out_text
+    assert "Using parent agent's model" in out_text
+    assert "LLM_INHERITED" in out_text
+    assert "HARNESS_INHERITED" in out_text
+    assert "Status.COMPLETED" in out_text
+    assert "responder" in out_text
+
+
+
+async def test_prompt_moo_approval_returns_at_once_and_polling_reaches_the_results(
+    mcp_client: Client[ClientTransport],
+) -> None:
+    """Approve through the app tool, then follow the run with the poll tool, on the real decision model,
+    the real Prompt Agent and the real orchestrators.
+
+    Approving must not wait for the orchestrators. The view's `SetInterval` calls `moo_poll_run`, so the poll
+    tool is what shows the run going from `running` to `completed`, with each result as it finishes.
+    """
+    started = await mcp_client.call_tool(
+        "prompt_MoO",
+        {
+            "prompt": (
+                "For patient P-4019's Medicare prior authorization, look up the CMS Local Coverage Determination for "
+                "glucose monitors (LCD 33822) and say in two sentences what it covers. "
+                "Read only: do not send, submit, post, write or change anything."
+            )
+        },
+    )
+    assert not started.is_error
+    sc = started.structured_content or {}
+    state = sc.get("state")
+    assert _is_str_mapping(state)
+    assert state["status"] == "awaiting_approval"
+    run_id = str(state["run_id"])
+    selected = [str(name) for name in cast(list[object], state["selected"])]
+    assert selected
+
+    # The view polls with Prefab's own `SetInterval`: every 1.5 s, while `running` is true, calling `moo_poll_run`.
+    view_json = json.dumps(sc.get("view"))
+    assert '"action": "setInterval"' in view_json
+    assert '"duration": 1500' in view_json
+    assert '"while": "{{ running }}"' in view_json
+    assert '"onTick"' in view_json
+    assert '"onComplete"' in view_json
+    assert "moo_poll_run" in view_json
+
+    listed = {tool.name: tool for tool in await mcp_client.list_tools()}
+    assert cast(Mapping[str, object], (listed["moo_poll_run"].meta or {})["ui"])["visibility"] == ["app"]
+
+    began = time.monotonic()
+    approved = await mcp_client.call_tool("moo_approve_plan", {"run_id": run_id})
+    assert time.monotonic() - began < 10.0
+    first = approved.structured_content or {}
+    assert first["status"] == "running"
+    assert first["results"] == []
+
+    seen: list[tuple[str, int]] = []
+    async with asyncio.timeout(1500):
+        while True:
+            polled = (await mcp_client.call_tool("moo_poll_run", {"run_id": run_id})).structured_content or {}
+            seen.append((str(polled["status"]), len(cast(list[object], polled["results"]))))
+            if polled["status"] != "running":
+                break
+            await asyncio.sleep(5)
+
+    # The first read after approving still saw the run running, and the run ended with every orchestrator's result.
+    assert seen[0][0] == "running"
+    assert polled["status"] == "completed", polled.get("error")
+    assert polled["error"] is None
+    results = cast(list[Mapping[str, object]], polled["results"])
+    assert sorted(str(item["orchestrator"]) for item in results) == sorted(selected)
+    assert all(item["status"] == "completed" and item["output"] for item in results)
+    assert [count for _status, count in seen] == sorted(count for _status, count in seen)
+
+    read_back = await mcp_client.call_tool("prompt_MoO", {"run_id": run_id})
+    summary = "".join(str(getattr(block, "text", "")) for block in read_back.content)
+    assert "Status: completed" in summary
+    for name in selected:
+        assert f"## {name} [completed]" in summary

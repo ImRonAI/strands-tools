@@ -48,18 +48,25 @@ function fixtureStream(
   };
 }
 
-export function createExecuteModel(): MockLanguageModelV4 {
+const PREFAB_CODE = `from prefab_ui.app import PrefabApp
+from prefab_ui.components import Column, Heading, Text
+with PrefabApp() as app:
+    with Column():
+        Heading("Route contract")
+        Text("The fixture rendered successfully.")`;
+
+// The main agent's tools are `prompt_MoO` and the generative UI tools, so the scripted
+// call is `generate_prefab_ui`.
+export function createPrefabModel(): MockLanguageModelV4 {
   return new MockLanguageModelV4({
     doStream: [
       fixtureStream(
         [
           {
             type: "tool-call",
-            toolCallId: "execute-prefab",
-            toolName: "execute",
-            input: JSON.stringify({
-              code: "return await call_tool('google_workspace', {})",
-            }),
+            toolCallId: "generate-prefab",
+            toolName: "generate_prefab_ui",
+            input: JSON.stringify({ code: PREFAB_CODE }),
           },
         ],
         "tool-calls",

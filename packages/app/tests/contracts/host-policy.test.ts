@@ -11,6 +11,7 @@ import type { ServerInfo } from "../../src/host/implementation.js";
  */
 
 let callTool: typeof import("../../src/host/implementation.js").callTool;
+let newAppBridge: typeof import("../../src/host/implementation.js").newAppBridge;
 
 beforeAll(async () => {
   vi.stubGlobal("window", {
@@ -19,8 +20,15 @@ beforeAll(async () => {
   vi.stubGlobal("document", {
     documentElement: { setAttribute: vi.fn(), style: {} },
   });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe(): void {}
+      disconnect(): void {}
+    },
+  );
   vi.stubGlobal("__OUBLIAI_SANDBOX_PROXY_BASE_URL__", "");
-  ({ callTool } = await import("../../src/host/implementation.js"));
+  ({ callTool, newAppBridge } = await import("../../src/host/implementation.js"));
 });
 
 afterAll(() => {
@@ -75,5 +83,35 @@ test("official host callTool accepts the MCP App MIME type", async () => {
 
   await expect(plan.appResourcePromise).resolves.toMatchObject({
     html: "<!doctype html>",
+  });
+});
+
+test("newAppBridge rejects app calls to model-only tools and allows app-visible tools", async () => {
+  const serverInfo = createServerInfo(RESOURCE_MIME_TYPE);
+  const modelOnlyTool = {
+    name: "prompt_MoO",
+    inputSchema: { type: "object" },
+    _meta: { ui: { visibility: ["model"] } },
+  } satisfies Tool;
+  const appOnlyTool = {
+    name: "moo_poll_run",
+    inputSchema: { type: "object" },
+    _meta: { ui: { visibility: ["app"] } },
+  } satisfies Tool;
+  serverInfo.tools.set(modelOnlyTool.name, modelOnlyTool);
+  serverInfo.tools.set(appOnlyTool.name, appOnlyTool);
+
+  const bridge = newAppBridge(serverInfo, {} as HTMLIFrameElement);
+  const extra = { mcpReq: { signal: new AbortController().signal } } as never;
+
+  await expect(
+    bridge.oncalltool?.({ name: "prompt_MoO", arguments: { prompt: "hi" } }, extra),
+  ).rejects.toThrow('Tool "prompt_MoO" is not available to apps');
+  expect(serverInfo.client.callTool).not.toHaveBeenCalled();
+
+  await expect(
+    bridge.oncalltool?.({ name: "moo_poll_run", arguments: { run_id: "r1" } }, extra),
+  ).resolves.toMatchObject({
+    content: [{ type: "text", text: "ok" }],
   });
 });

@@ -5,7 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
     "fastmcp[apps,code-mode,tasks]==4.1.0",
     "mcp==2.3.0",
-    "prefab-ui==0.20.2",
+    "prefab-ui==0.21.1",
     "httpx2==2.13.1",
     "fastmcp-tasks==4.1.0",
     "py-key-value-aio[filetree,redis,wrappers-encryption]==0.4.6",
@@ -27,6 +27,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+pythonpath = ["../../tests"]
 testpaths = ["tests"]
 
 [tool.pyright]
@@ -34,4 +35,4 @@ venvPath = "../.."
 venv = ".venv"
 typeCheckingMode = "strict"
 include = ["src", "tests"]
-extraPaths = ["../../src/tools", "../../src", "src", "../client/src"]
+extraPaths = ["../../src/tools", "../../src", "src", "../client/src", "../../tests"]

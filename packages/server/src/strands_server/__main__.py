@@ -22,9 +22,11 @@ for _extra_path in (
     if _extra_str not in sys.path:
         sys.path.insert(0, _extra_str)
 
+from dotenv import load_dotenv
 from fastmcp import FastMCP
 
 from strands_server.auth.provider import build_auth
+from strands_server.domain_server import default_model_factory_from_env
 from strands_server.runtime.cors import browser_cors_middleware, browser_origins_from_env
 from strands_server.runtime.storage import build_client_storage
 from strands_server.server import build_server
@@ -42,6 +44,8 @@ def _is_obj_sequence(val: object) -> TypeGuard[Sequence[object]]:
 
 def create_server() -> FastMCP:
     """Entrypoint for `fastmcp run fastmcp.json` and `python -m strands_server`."""
+    load_dotenv()
+    model_factory = default_model_factory_from_env()
     access_token = (
         os.environ.get(SINGLE_TENANT_ACCESS_TOKEN_ENV)
         or os.environ.get(FALLBACK_ACCESS_TOKEN_ENV)
@@ -58,13 +62,13 @@ def create_server() -> FastMCP:
         auth = StaticTokenVerifier(
             tokens={access_token: {"client_id": "strands-operator", "scopes": []}}
         )
-        return build_server(auth=auth)
+        return build_server(auth=auth, model_factory=model_factory)
 
     platform_auth = (
         os.environ.get(PLATFORM_AUTH_ENV) or os.environ.get(FALLBACK_PLATFORM_AUTH_ENV) or "true"
     )
     if platform_auth.lower() == "true":
-        return build_server(auth=None)
+        return build_server(auth=None, model_factory=model_factory)
 
     base_url = os.environ.get("STRANDS_BASE_URL") or os.environ.get("OUBLIAI_BASE_URL")
     client_id = os.environ.get("STRANDS_OAUTH_CLIENT_ID") or os.environ.get("OUBLIAI_TELNYX_CLIENT_ID")
@@ -84,9 +88,9 @@ def create_server() -> FastMCP:
             allowed_client_redirect_uris=redirect_uris,
             client_storage=build_client_storage(),
         )
-        return build_server(auth=oauth_auth)
+        return build_server(auth=oauth_auth, model_factory=model_factory)
 
-    return build_server(auth=None)
+    return build_server(auth=None, model_factory=model_factory)
 
 
 def run_options() -> dict[str, object]:
@@ -94,6 +98,12 @@ def run_options() -> dict[str, object]:
     transport = os.environ.get("STRANDS_MCP_TRANSPORT", "http")
     options: dict[str, object] = {"transport": transport}
     if transport == "http":
+        host = os.environ.get("STRANDS_MCP_HOST")
+        port = os.environ.get("STRANDS_MCP_PORT")
+        if host:
+            options["host"] = host
+        if port:
+            options["port"] = int(port)
         origins = browser_origins_from_env(os.environ)
         if origins:
             options["middleware"] = browser_cors_middleware(origins)
@@ -106,8 +116,17 @@ def main() -> None:
     transport_val = str(opts.get("transport", "http"))
     if transport_val == "stdio":
         create_server().run(transport="stdio")
-    else:
-        create_server().run(transport="http")
+        return
+    host = opts.get("host")
+    port = opts.get("port")
+    origins = browser_origins_from_env(os.environ)
+    create_server().run(
+        transport="http",
+        host=host if isinstance(host, str) else None,
+        port=port if isinstance(port, int) else None,
+        middleware=browser_cors_middleware(origins) if origins else None,
+        allowed_origins=origins if origins else None,
+    )
 
 
 if __name__ == "__main__":

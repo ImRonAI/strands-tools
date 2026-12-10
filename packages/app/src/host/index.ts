@@ -36,7 +36,7 @@ interface HostDebugState {
 
 declare global {
   interface Window {
-    __oubliaiHost: HostDebugState;
+    __oubliaiHost?: HostDebugState;
   }
 }
 

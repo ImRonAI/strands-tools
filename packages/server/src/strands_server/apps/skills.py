@@ -1,5 +1,5 @@
 # pyright: strict
-"""Strands Agent Skills workspace: Pattern #2 (`skill`) & Pattern #3 (`use_skill` with assignable tools)."""
+"""Strands Agent Skills workspace: Pattern #2 (`skill`) & Pattern #3 (`use_skill`)."""
 
 from fastmcp.apps.app import FastMCPApp
 from prefab_ui.app import PrefabApp
@@ -14,13 +14,12 @@ from strands_server.apps.recipes import (
     register_list_backend,
 )
 
-GENERATED_TOOLS = frozenset({"skill", "use_skill", "configure_skill_tools", "list_available_skills"})
+GENERATED_TOOLS = frozenset({"skill", "use_skill", "list_available_skills"})
 
 
-class AssignSkillToolsForm(BaseModel):
-    action: str = "assign"
+class RunSkillForm(BaseModel):
     skill_name: str = "file-processing"
-    tool_names: str = "calculator,current_time,file_read,file_write"
+    request: str = "Summarize available skill capabilities."
 
 
 COLUMNS = (
@@ -48,8 +47,8 @@ skill_detail = register_detail_backend(
     tool="skill",
     id_param="skill_name",
 )
-skill_assign_tools = register_form_backend(
-    app, name="skill_assign_tools", tool="configure_skill_tools", model=AssignSkillToolsForm
+skill_run_form = register_form_backend(
+    app, name="skill_run_form", tool="use_skill", model=RunSkillForm
 )
 
 
@@ -60,10 +59,10 @@ def workspace() -> PrefabApp:
         columns=COLUMNS,
         detail_backend=skill_detail,
         detail_fields=(("text", "Skill Instructions"),),
-        create_form=(AssignSkillToolsForm, skill_assign_tools),
+        create_form=(RunSkillForm, skill_run_form),
         notes=(
             "Implements Pattern #2 (create_skill_tool -> skill) and Pattern #3 (create_skill_agent_tool -> use_skill).",
-            "Pattern #3 (use_skill) can be dynamically assigned any tools from the server catalog via configure_skill_tools or the assigned_tools argument.",
+            "Pattern #3 (use_skill) automatically equips each isolated skill sub-agent with its skill subdirectory tools and the active CodeMode meta tools (get_tags, search, get_schema, execute).",
         ),
     )
 

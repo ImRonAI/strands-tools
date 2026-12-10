@@ -88,6 +88,8 @@ def use_llm(
     if agent is not None:
         trace_attributes = getattr(agent, "trace_attributes", {})
         extra_kwargs["callback_handler"] = getattr(agent, "callback_handler", None)
+        if getattr(agent, "model", None) is not None:
+            extra_kwargs["model"] = agent.model
 
         # If specific tools are provided, filter parent tools; otherwise inherit all tools from parent
         if tools is not None:

@@ -81,8 +81,8 @@ beforeAll(async () => {
     "http://localhost:8081/sandbox.html",
   );
   ({ buildRenderPlan } = await import("../../src/workspace/render-plan.js"));
-  const url = process.env.OUBLIAI_TEST_MCP_URL ?? inject("mcpUrl");
-  const token = process.env.OUBLIAI_TEST_TOKEN ?? inject("e2eToken");
+  const url = process.env["OUBLIAI_TEST_MCP_URL"] ?? inject("mcpUrl");
+  const token = process.env["OUBLIAI_TEST_TOKEN"] ?? inject("e2eToken");
   client = await createOubliaiMcpClient({ url, token });
 });
 

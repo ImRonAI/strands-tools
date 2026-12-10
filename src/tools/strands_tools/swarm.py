@@ -199,6 +199,12 @@ def _create_custom_agents(
 
             # Get actual tool objects from parent agent's registry
             agent_tools = [parent_agent.tool_registry.registry[tool_name] for tool_name in filtered_tool_names]
+        elif agent_tools is None and parent_agent and hasattr(parent_agent, "tool_registry"):
+            agent_tools = [
+                tool_obj
+                for tool_name, tool_obj in parent_agent.tool_registry.registry.items()
+                if tool_name not in ("handoff_to_agent", "swarm")
+            ]
 
         # Resolve model if model_provider or model_id is specified
         model_provider = spec.get("model_provider")

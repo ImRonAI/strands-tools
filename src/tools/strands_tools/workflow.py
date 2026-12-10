@@ -1118,6 +1118,8 @@ def workflow(
         # Initialize manager if needed
         if _manager is None:
             _manager = WorkflowManager(parent_agent=agent)
+        elif agent is not None:
+            _manager.parent_agent = agent
 
         # Route to appropriate handler
         if action == "create":

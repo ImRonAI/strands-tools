@@ -88,7 +88,7 @@ export function mountMediaPanel(
     message: string,
     lastError?: string,
   ): void => {
-    status.dataset.mediaState = state;
+    status.dataset["mediaState"] = state;
     status.textContent = message;
     window.__oubliaiMedia = lastError
       ? { state, connectCalls, disconnectCalls, lastError }
