@@ -24,10 +24,9 @@ from strands_server.domain_registry import is_valid_domain
 from strands_server.operations import OperationsComposition
 
 
-DEFAULT_NIM_MODEL_ID = "moonshotai/kimi-k3.1-pro"
+DEFAULT_NIM_MODEL_ID = "minimaxai/minimax-m3.1-flash"
 DEFAULT_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_NIM_MAX_TOKENS = 68000
-DEFAULT_NIM_REASONING_EFFORT = "max"
 
 
 def build_nim_openai_model(
@@ -38,16 +37,17 @@ def build_nim_openai_model(
 ) -> OpenAIModel:
     """Build a native Strands `OpenAIModel` targeting NVIDIA NIM's OpenAI-compatible API."""
     clean_model_id = model_id.removeprefix("nvidia_nim/")
+    params: dict[str, object] = {"max_tokens": DEFAULT_NIM_MAX_TOKENS}
+    effort = os.environ.get("STRANDS_REASONING_EFFORT", "").strip()
+    if effort:
+        params["extra_body"] = {"reasoning_effort": effort}
     return OpenAIModel(
         client_args={
             "api_key": api_key,
             "base_url": base_url,
         },
         model_id=clean_model_id,
-        params={
-            "max_tokens": DEFAULT_NIM_MAX_TOKENS,
-            "extra_body": {"reasoning_effort": DEFAULT_NIM_REASONING_EFFORT},
-        },
+        params=params,
     )
 
 

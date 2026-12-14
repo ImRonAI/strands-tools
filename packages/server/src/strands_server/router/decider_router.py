@@ -318,7 +318,7 @@ class StrandsDeciderRouter:
         if explicit_decider_model:
             nim_key = (os.environ.get("NVIDIA_NIM_API_KEY") or "").strip()
             if explicit_decider_model.startswith("nvidia_nim/") or (
-                nim_key and explicit_decider_model.startswith("moonshotai/")
+                nim_key and explicit_decider_model.startswith(("minimaxai/", "moonshotai/"))
             ):
                 from strands_server.domain_server import build_nim_openai_model
 
