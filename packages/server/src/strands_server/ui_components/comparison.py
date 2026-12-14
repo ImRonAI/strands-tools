@@ -90,7 +90,8 @@ async def show_comparison(
     suggested_fields: list[SuggestedField] | None = None,
     verdict: str | None = None,
 ) -> ToolResult:
-    """Render Level 1 of the comparison flow: a side-by-side comparison table across shortlisted places.
+    """Render Level 1 of the interactive comparison flow: a side-by-side table across any shortlisted
+    options (e.g., products, contacts, vendors, software plans, businesses, providers, or facilities).
 
     Highlights the best option(s) per row (`.sx-best`), links `[n]` source citations,
     presents selectable `suggested_fields` chips with an 'Add & refresh' button,

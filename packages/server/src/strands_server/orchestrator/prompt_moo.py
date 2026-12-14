@@ -27,10 +27,11 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 
 from pydantic import BaseModel, Field
 from strands import Agent
+from strands.agent.agent_result import AgentResult
 from strands.models.model import Model
 from strands.multiagent import GraphBuilder, GraphResult
 from strands.multiagent.base import NodeResult
@@ -45,7 +46,8 @@ from strands_server.router.decider_router import RoutingDecision, StrandsDecider
 
 PROMPT_ENGINEERING_SKILL = "prompt-engineering-patterns"
 
-RunStatus = Literal["awaiting_approval", "running", "completed", "failed", "rejected"]
+RunStatus = Literal["planning", "awaiting_approval", "running", "completed", "failed", "rejected"]
+_TModel = TypeVar("_TModel", bound=BaseModel)
 
 
 class OrchestratorAssignment(BaseModel):
@@ -134,15 +136,15 @@ class MoORun:
 
     run_id: str
     prompt: str
-    decision: RoutingDecision
-    selected: list[DomainName]
-    prompt_agent: Agent
-    plan: MoOPlan
-    status: RunStatus = "awaiting_approval"
+    decision: RoutingDecision | None = None
+    selected: list[DomainName] = field(default_factory=list[DomainName])
+    prompt_agent: Agent | None = None
+    plan: MoOPlan | None = None
+    status: RunStatus = "planning"
     prompts: dict[str, str] = field(default_factory=dict[str, str])
     results: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
     live: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
-    # The background task that runs an approved plan, kept here so it is not garbage-collected.
+    # The background task that plans or runs this job, kept here so it is not garbage-collected.
     task: asyncio.Task[None] | None = None
     # Why the run failed, when it did.
     error: str | None = None
@@ -209,39 +211,161 @@ class PromptMoO:
             raise KeyError(f"Unknown prompt_MoO run {run_id!r}.")
         return run
 
-    async def start(self, prompt: str) -> MoORun:
-        """Steps 1 and 2: ask the decision model, then have the Prompt Agent write the plan."""
-        decision = await self.router.route(prompt)
+    @staticmethod
+    def _new_live_entry(name: str, status: str) -> dict[str, Any]:
+        return {
+            "orchestrator": name,
+            "status": status,
+            "current_tool": "",
+            "tools_used": cast(list[str], []),
+            "output": "",
+            "reasoning": "",
+        }
+
+    @staticmethod
+    async def _stream_structured(
+        agent: Agent,
+        prompt: str,
+        *,
+        output_model: type[_TModel],
+        entry: dict[str, Any],
+    ) -> _TModel:
+        """Stream a native Strands `Agent.stream_async(..., structured_output_model=...)` call into `entry`."""
+        final_result: AgentResult | None = None
+        async for event in agent.stream_async(prompt, structured_output_model=output_model):
+            if not isinstance(event, Mapping):
+                continue
+            event_map = cast(Mapping[str, Any], event)
+            data: object = event_map.get("data")
+            if isinstance(data, str) and data:
+                entry["output"] = f"{entry.get('output', '')}{data}"
+            reasoning: object = event_map.get("reasoningText")
+            if isinstance(reasoning, str) and reasoning:
+                entry["reasoning"] = f"{entry.get('reasoning', '')}{reasoning}"
+            maybe_res: object = event_map.get("result")
+            if isinstance(maybe_res, AgentResult):
+                final_result = maybe_res
+        parsed = final_result.structured_output if final_result is not None else None
+        if not isinstance(parsed, output_model):
+            raise RuntimeError(f"Agent {agent.name!r} did not return {output_model.__name__}.")
+        return parsed
+
+    def _create_planning_run(self, prompt: str) -> MoORun:
+        run = MoORun(
+            run_id=f"moo-{uuid.uuid4().hex[:12]}",
+            prompt=prompt,
+            status="planning",
+            live={"decider": self._new_live_entry("decider", "routing")},
+        )
+        self.runs[run.run_id] = run
+        return run
+
+    async def _run_start(self, run: MoORun) -> MoORun:
+        decider_entry = run.live.setdefault("decider", self._new_live_entry("decider", "routing"))
+        decision: RoutingDecision | None = None
+        async for event in self.router.stream_route(run.prompt):
+            data: object = event.get("data")
+            if isinstance(data, str) and data:
+                decider_entry["output"] = f"{decider_entry.get('output', '')}{data}"
+            reasoning: object = event.get("reasoningText")
+            if isinstance(reasoning, str) and reasoning:
+                decider_entry["reasoning"] = f"{decider_entry.get('reasoning', '')}{reasoning}"
+            maybe_decision: object = event.get("decision")
+            if isinstance(maybe_decision, RoutingDecision):
+                decision = maybe_decision
+        if decision is None:
+            raise RuntimeError("The decision model did not return a routing decision.")
         selected: list[DomainName] = [name for name in DOMAINS if name in decision.active_namespaces]
         if not selected:
             raise RuntimeError(
                 "The decision model rated no orchestrator at the set level for this prompt. "
                 f"Ratings: {decision.scores}"
             )
+        run.decision = decision
+        run.selected = selected
+        decider_entry["status"] = "completed"
+        decider_entry["output"] = f"Selected orchestrators: {', '.join(selected)}"
+
+        planner_entry = self._new_live_entry("prompt_agent", "planning")
+        run.live["prompt_agent"] = planner_entry
         # The harness opens its MCP and skill resources on build, so the build runs off the event loop.
         prompt_agent = await asyncio.to_thread(self._build_prompt_agent)
-        result = await prompt_agent.invoke_async(
-            f"User prompt: {prompt}\n"
+        run.prompt_agent = prompt_agent
+        plan = await self._stream_structured(
+            prompt_agent,
+            f"User prompt: {run.prompt}\n"
             f"Decision model ratings: {decision.scores}\n"
             f"Selected orchestrators: {selected}\n"
             "Write the plan. Include exactly one assignment per selected orchestrator. "
             "Use `depends_on` on each assignment to specify which orchestrators run concurrently (`depends_on: []`) "
             "and which run sequentially after upstream orchestrators (`depends_on: [...]`).",
-            structured_output_model=MoOPlan,
+            output_model=MoOPlan,
+            entry=planner_entry,
         )
-        plan = result.structured_output
-        if not isinstance(plan, MoOPlan):
-            raise RuntimeError("The Prompt Agent did not return a plan.")
         resolve_plan_edges(selected, plan)
-        run = MoORun(
-            run_id=f"moo-{uuid.uuid4().hex[:12]}",
-            prompt=prompt,
-            decision=decision,
-            selected=selected,
-            prompt_agent=prompt_agent,
-            plan=plan,
+        run.plan = plan
+        run.live = {}
+        run.error = None
+        run.status = "awaiting_approval"
+        return run
+
+    async def _drain_start(self, run: MoORun) -> None:
+        try:
+            await self._run_start(run)
+        except Exception as error:  # noqa: BLE001 - recorded on the run; nothing is awaiting this task
+            run.status = "failed"
+            run.error = f"{type(error).__name__}: {error}"
+
+    def start_in_background(self, prompt: str) -> MoORun:
+        """Start planning asynchronously and return at once with `status == 'planning'`."""
+        run = self._create_planning_run(prompt)
+        run.task = asyncio.create_task(self._drain_start(run), name=f"prompt_moo_plan:{run.run_id}")
+        return run
+
+    async def start(self, prompt: str) -> MoORun:
+        """Steps 1 and 2: ask the decision model, then have the Prompt Agent write the plan."""
+        run = self._create_planning_run(prompt)
+        try:
+            return await self._run_start(run)
+        except Exception as error:
+            run.status = "failed"
+            run.error = f"{type(error).__name__}: {error}"
+            raise
+
+    async def _run_revise(self, run: MoORun, feedback: str) -> MoORun:
+        if run.prompt_agent is None:
+            raise RuntimeError(f"Run {run.run_id} has no Prompt Agent session to revise.")
+        planner_entry = run.live.setdefault("prompt_agent", self._new_live_entry("prompt_agent", "planning"))
+        plan = await self._stream_structured(
+            run.prompt_agent,
+            f"The user did not approve the plan. Their feedback: {feedback}\n"
+            "Rewrite the plan. Include exactly one assignment per selected orchestrator and keep `depends_on` acyclic.",
+            output_model=MoOPlan,
+            entry=planner_entry,
         )
-        self.runs[run.run_id] = run
+        resolve_plan_edges(run.selected, plan)
+        run.plan = plan
+        run.live = {}
+        run.error = None
+        run.status = "awaiting_approval"
+        return run
+
+    async def _drain_revise(self, run: MoORun, feedback: str) -> None:
+        try:
+            await self._run_revise(run, feedback)
+        except Exception as error:  # noqa: BLE001 - recorded on the run; nothing is awaiting this task
+            run.status = "failed"
+            run.error = f"{type(error).__name__}: {error}"
+
+    def revise_in_background(self, run_id: str, feedback: str) -> MoORun:
+        """Revise an unapproved plan asynchronously and return at once with `status == 'planning'`."""
+        run = self.get(run_id)
+        if run.status != "awaiting_approval":
+            raise RuntimeError(f"Run {run_id} is {run.status}; only a plan awaiting approval can be revised.")
+        run.status = "planning"
+        run.error = None
+        run.live = {"prompt_agent": self._new_live_entry("prompt_agent", "planning")}
+        run.task = asyncio.create_task(self._drain_revise(run, feedback), name=f"prompt_moo_revise:{run.run_id}")
         return run
 
     async def revise(self, run_id: str, feedback: str) -> MoORun:
@@ -249,16 +373,56 @@ class PromptMoO:
         run = self.get(run_id)
         if run.status != "awaiting_approval":
             raise RuntimeError(f"Run {run_id} is {run.status}; only a plan awaiting approval can be revised.")
-        result = await run.prompt_agent.invoke_async(
-            f"The user did not approve the plan. Their feedback: {feedback}\n"
-            "Rewrite the plan. Include exactly one assignment per selected orchestrator and keep `depends_on` acyclic.",
-            structured_output_model=MoOPlan,
+        run.status = "planning"
+        run.error = None
+        run.live = {"prompt_agent": self._new_live_entry("prompt_agent", "planning")}
+        try:
+            return await self._run_revise(run, feedback)
+        except Exception as error:
+            run.status = "failed"
+            run.error = f"{type(error).__name__}: {error}"
+            raise
+
+    async def _run_review(self, run: MoORun, feedback: str) -> MoORun:
+        if run.prompt_agent is None:
+            raise RuntimeError(f"Run {run.run_id} has no Prompt Agent session to review.")
+        planner_entry = run.live.setdefault("prompt_agent", self._new_live_entry("prompt_agent", "planning"))
+        outputs = "\n\n".join(
+            f"## {name} [{item['status']}]\n{item['output']}" for name, item in run.results.items()
         )
-        plan = result.structured_output
-        if not isinstance(plan, MoOPlan):
-            raise RuntimeError("The Prompt Agent did not return a revised plan.")
+        plan = await self._stream_structured(
+            run.prompt_agent,
+            f"The orchestrators finished. Their results:\n\n{outputs}\n\n"
+            f"The lead agent reviewed them and sent this feedback: {feedback}\n"
+            "Write a new plan for the follow-up work. Include exactly one assignment per selected orchestrator "
+            "and keep `depends_on` acyclic.",
+            output_model=MoOPlan,
+            entry=planner_entry,
+        )
         resolve_plan_edges(run.selected, plan)
         run.plan = plan
+        run.prompts = {}
+        run.live = {}
+        run.error = None
+        run.status = "awaiting_approval"
+        return run
+
+    async def _drain_review(self, run: MoORun, feedback: str) -> None:
+        try:
+            await self._run_review(run, feedback)
+        except Exception as error:  # noqa: BLE001 - recorded on the run; nothing is awaiting this task
+            run.status = "failed"
+            run.error = f"{type(error).__name__}: {error}"
+
+    def review_in_background(self, run_id: str, feedback: str) -> MoORun:
+        """Write a follow-up plan asynchronously and return at once with `status == 'planning'`."""
+        run = self.get(run_id)
+        if run.status not in ("completed", "failed"):
+            raise RuntimeError(f"Run {run_id} is {run.status}; only a finished run can be reviewed.")
+        run.status = "planning"
+        run.error = None
+        run.live = {"prompt_agent": self._new_live_entry("prompt_agent", "planning")}
+        run.task = asyncio.create_task(self._drain_review(run, feedback), name=f"prompt_moo_review:{run.run_id}")
         return run
 
     async def review(self, run_id: str, feedback: str) -> MoORun:
@@ -269,24 +433,15 @@ class PromptMoO:
         run = self.get(run_id)
         if run.status not in ("completed", "failed"):
             raise RuntimeError(f"Run {run_id} is {run.status}; only a finished run can be reviewed.")
-        outputs = "\n\n".join(
-            f"## {name} [{item['status']}]\n{item['output']}" for name, item in run.results.items()
-        )
-        result = await run.prompt_agent.invoke_async(
-            f"The orchestrators finished. Their results:\n\n{outputs}\n\n"
-            f"The lead agent reviewed them and sent this feedback: {feedback}\n"
-            "Write a new plan for the follow-up work. Include exactly one assignment per selected orchestrator "
-            "and keep `depends_on` acyclic.",
-            structured_output_model=MoOPlan,
-        )
-        plan = result.structured_output
-        if not isinstance(plan, MoOPlan):
-            raise RuntimeError("The Prompt Agent did not return a follow-up plan.")
-        resolve_plan_edges(run.selected, plan)
-        run.plan = plan
-        run.prompts = {}
-        run.status = "awaiting_approval"
-        return run
+        run.status = "planning"
+        run.error = None
+        run.live = {"prompt_agent": self._new_live_entry("prompt_agent", "planning")}
+        try:
+            return await self._run_review(run, feedback)
+        except Exception as error:
+            run.status = "failed"
+            run.error = f"{type(error).__name__}: {error}"
+            raise
 
     def reject(self, run_id: str) -> MoORun:
         """Step 3, rejected: the run ends and nothing reaches an orchestrator."""
@@ -305,13 +460,7 @@ class PromptMoO:
         run.error = None
         run.results = {}
         run.live = {
-            name: {
-                "orchestrator": name,
-                "status": "writing_prompts",
-                "current_tool": "",
-                "tools_used": [],
-                "output": "",
-            }
+            name: self._new_live_entry(name, "writing_prompts")
             for name in run.selected
         }
         return run
@@ -325,13 +474,7 @@ class PromptMoO:
         domain = raw_node_id.split("/", 1)[0]
         existing = run.live.get(domain)
         if existing is None:
-            entry: dict[str, Any] = {
-                "orchestrator": domain,
-                "status": "running",
-                "current_tool": "",
-                "tools_used": cast(list[str], []),
-                "output": "",
-            }
+            entry = PromptMoO._new_live_entry(domain, "running")
             run.live[domain] = entry
         else:
             entry = existing
@@ -363,6 +506,10 @@ class PromptMoO:
             if isinstance(data, str) and data:
                 entry["status"] = "running"
                 entry["output"] = f"{entry.get('output', '')}{data}"
+            reasoning: object = leaf_map.get("reasoningText")
+            if isinstance(reasoning, str) and reasoning:
+                entry["status"] = "running"
+                entry["reasoning"] = f"{entry.get('reasoning', '')}{reasoning}"
             if leaf_map.get("type") == "tool_stream":
                 tse: object = leaf_map.get("tool_stream_event")
                 if isinstance(tse, Mapping):
@@ -412,14 +559,18 @@ class PromptMoO:
 
     async def _stream(self, run: MoORun) -> AsyncIterator[dict[str, Any]]:
         try:
-            written = await run.prompt_agent.invoke_async(
+            if run.prompt_agent is None or run.plan is None:
+                raise RuntimeError(f"Run {run.run_id} has no approved plan to execute.")
+            prompt_entry = self._new_live_entry("prompt_agent", "writing_prompts")
+            run.live["prompt_agent"] = prompt_entry
+            prompts = await self._stream_structured(
+                run.prompt_agent,
                 f"The user approved the plan. Load the {PROMPT_ENGINEERING_SKILL} skill and write one engineered "
                 f"prompt per selected orchestrator: {run.selected}.",
-                structured_output_model=OrchestratorPrompts,
+                output_model=OrchestratorPrompts,
+                entry=prompt_entry,
             )
-            prompts = written.structured_output
-            if not isinstance(prompts, OrchestratorPrompts):
-                raise RuntimeError("The Prompt Agent did not return the orchestrator prompts.")
+            run.live.pop("prompt_agent", None)
             run.prompts = {item.orchestrator: item.prompt for item in prompts.prompts}
             missing = [name for name in run.selected if name not in run.prompts]
             if missing:

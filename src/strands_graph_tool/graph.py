@@ -8,6 +8,7 @@ the registries the rest of the package reads.
 
 from __future__ import annotations
 
+import os
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
@@ -28,8 +29,20 @@ SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
 @lru_cache(maxsize=1)
 def registered_skills() -> dict[str, Skill]:
-    """Every skill under `src/skills`, as the SDK's own `Skill` objects, by name."""
-    return {skill.name: skill for skill in Skill.from_directory(SKILLS_DIR)}
+    """Every skill under `src/skills` (plus `STRANDS_SKILLS_DIR` if set), as native SDK `Skill` objects."""
+    found: dict[str, Skill] = {}
+    roots: list[Path] = []
+    if SKILLS_DIR.is_dir():
+        roots.append(SKILLS_DIR)
+    env_dir = os.environ.get("STRANDS_SKILLS_DIR", "").strip()
+    if env_dir:
+        extra = Path(env_dir).expanduser().resolve()
+        if extra.is_dir() and extra != SKILLS_DIR.resolve():
+            roots.append(extra)
+    for root in roots:
+        for skill in Skill.from_directory(root):
+            found[skill.name] = skill
+    return found
 
 
 _MODEL_FACTORIES: dict[str, ModelFactory] = {}

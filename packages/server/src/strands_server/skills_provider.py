@@ -41,8 +41,13 @@ VENDOR_SKILL_CANDIDATES: tuple[Path, ...] = (
 )
 
 
+def clear_skills_provider_cache() -> None:
+    """Clear cached `SkillsDirectoryProvider` instances after skills are added, created, or edited."""
+    _CACHED_PROVIDER.clear()
+
+
 def get_all_skill_roots(*, include_vendor_roots: bool | None = None) -> list[Path]:
-    """Return all existing workspace and (when enabled) vendor skill root directories."""
+    """Return all existing workspace, `STRANDS_SKILLS_DIR`, and (when enabled) vendor skill root directories."""
     import os
 
     if include_vendor_roots is None:
@@ -53,7 +58,11 @@ def get_all_skill_roots(*, include_vendor_roots: bool | None = None) -> list[Pat
         )
     roots: list[Path] = []
     seen: set[Path] = set()
-    candidates: list[Path] = [SAMPLE_SKILLS_DIR, SKILLS_DIR]
+    candidates: list[Path] = []
+    env_skills_dir = os.environ.get("STRANDS_SKILLS_DIR", "").strip()
+    if env_skills_dir:
+        candidates.append(Path(env_skills_dir))
+    candidates.extend([SKILLS_DIR, SAMPLE_SKILLS_DIR])
     if include_vendor_roots:
         candidates.extend(VENDOR_SKILL_CANDIDATES)
     for root in candidates:
@@ -99,6 +108,7 @@ __all__ = [
     "SkillsDirectoryProvider",
     "VENDOR_SKILL_CANDIDATES",
     "VSCodeSkillsProvider",
+    "clear_skills_provider_cache",
     "get_all_skill_roots",
     "get_skills_directory_provider",
 ]

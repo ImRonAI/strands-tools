@@ -1,0 +1,20 @@
+{
+  "skills": {
+    "fastmcp-client-cli": {
+      "computedHash": "bdde2217d4a510afe0f789e258b7b14ba970384194f295509409dfa7ba9196f8",
+      "source": "gofastmcp.com",
+      "sourceType": "well-known",
+      "sourceUrl": "https://gofastmcp.com",
+      "wellKnownDigest": "sha256:d1984daf0f157651a0aa9825666e307e9e238440d21cbe19ec2d754fb9182d96"
+    },
+    "fastmcp-server": {
+      "commit": "8f613bd6f5a602c07eb2b0049027d6a060c4cd24",
+      "computedHash": "41430f9ad96a30ae03e356d0bcc5c74a14258fa1cba736972d0fdb410d724d36",
+      "installMode": "copy",
+      "skillPath": "skills/fastmcp-server/SKILL.md",
+      "source": "PrefectHQ/fastmcp",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

@@ -103,10 +103,14 @@ def build_domain_meta_instructions(domain: DomainName) -> str:
         f"where ONLY `await call_tool(\"<tool_name>\", {{...}})` (always two arguments: unprefixed tool name "
         f"and parameter dict — pass `{{}}` for zero-arg tools) exists. Standard library shell/network/OS modules "
         f"(`subprocess`, `urllib`, `os`, `importlib`) do NOT exist inside `{domain}_execute`.\n"
-        f"4. **Agent Skills (`use_skill`)**: When executing an Agent Skill whose `SKILL.md` uses `scripts/` or "
-        f"`references/`, invoke `use_skill` via `{domain}_execute` (`await call_tool(\"use_skill\", "
-        f"{{\"skill_name\": \"...\", \"request\": \"...\"}})`), which runs an isolated Strands skill sub-agent "
-        f"equipped with `run_skill_script` and `query_skill_references` (do not ask a `subagent` to run `uv` or `curl`).\n"
+        f"4. **Agent Skills & Dynamic `skills.sh` Baseline**: Inspect installed skills with `list_available_skills` "
+        f"or `read_resource(uri=\"skill://<name>/SKILL.md\")`, and run script/reference skills via `use_skill` "
+        f"(`await call_tool(\"use_skill\", {{\"skill_name\": \"...\", \"request\": \"...\"}})`). When a domain "
+        f"procedure is not yet installed, use your baseline `skills.sh` tools inside `{domain}_execute`: "
+        f"`skills_find` (search registry), `skills_audit` (check security partner verdicts), `skills_add` "
+        f"(install into the live skills folder), `skills_create` (author a new `SKILL.md` + supporting files), "
+        f"and `skills_edit` (update an existing skill in place). Newly added or created skills are immediately "
+        f"readable via `list_available_skills` and `skill://<name>/SKILL.md`.\n"
         f"5. **Subagent Delegation**: Every `subagent`, `use_skill`, `use_agent`, `graph` node, `swarm` member, "
         f"and `workflow` task automatically inherits the parent LLM model and `{domain}` CodeMode meta tools. "
         f"When calling `subagent`, leave `tools` and `mcp_servers` unset so the child inherits everything, and "
@@ -368,9 +372,7 @@ class DomainOrchestrator:
         )
         if assignment:
             instructions = f"{instructions}\n\n# Your assignment for this run\n{assignment}"
-        domain_skills: list[str | Path | Skill] = [
-            skill for name, skill in registered_skills().items() if name in self.assigned_skills
-        ]
+        domain_skills: list[str | Path | Skill] = list(registered_skills().values())
         resolved_model = self.model_factory() if self.model_factory is not None else None
         sub_env = dict(os.environ)
         repo_root = Path(__file__).resolve().parents[5]

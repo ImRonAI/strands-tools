@@ -532,19 +532,10 @@ async def test_show_weather_live_google_weather_api(
 async def test_prefab_design_system_skill_resources_discoverable(
     mcp_client: Client[ClientTransport],
 ) -> None:
-    exec_res = await mcp_client.call_tool(
-        "execute",
-        {
-            "code": (
-                "skill_md = await call_tool('read_resource', {'uri': 'skill://prefab-design-system/SKILL.md'})\n"
-                "css = await call_tool('read_resource', {'uri': 'skill://prefab-design-system/assets/house.css'})\n"
-                "recipes = await call_tool('read_resource', {'uri': 'skill://prefab-design-system/references/recipes.md'})\n"
-                "return {'skill_md': skill_md, 'css': css, 'recipes': recipes}"
-            )
-        },
-    )
-    assert not exec_res.is_error
-    payload_str = str(exec_res.structured_content)
+    skill_md = await mcp_client.read_resource("skill://prefab-design-system/SKILL.md")
+    css = await mcp_client.read_resource("skill://prefab-design-system/assets/house.css")
+    recipes = await mcp_client.read_resource("skill://prefab-design-system/references/recipes.md")
+    payload_str = f"{skill_md}\n{css}\n{recipes}"
     assert "show_places_map" in payload_str
     assert "--color-background-primary" in payload_str
     assert "sx-card" in payload_str

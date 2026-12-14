@@ -65,6 +65,16 @@ dependencies = [
     "tenacity>=8.2.0",
     "apify-client>=2.0.0,<3.0.0",
     "polite-http>=0.1.4",
+    "prompt-toolkit>=3.0.0",
+    "aws-requests-auth>=0.4.3",
+    "dill>=0.4.0",
+    "termcolor>=2.4.0",
+    "pymongo>=4.0.0",
+    "elasticsearch>=8.0.0",
+    "mem0ai>=1.0.0",
+    "chess>=1.10.0",
+    "halo>=0.0.31",
+    "spinners>=0.0.24",
 ]
 
 [project.optional-dependencies]
@@ -95,6 +105,7 @@ exclude = ["mcp*", "skills*", "research*", "_output*", "_scratch*", "tools*", "d
 asyncio_mode = "auto"
 pythonpath = ["src", "src/tools", "packages/server/src", "packages/client/src", "tests"]
 testpaths = ["tests", "packages/server/tests", "packages/client/tests"]
+markers = ["slow: live multi-agent LLM end-to-end tests"]
 
 [tool.pyright]
 venvPath = "."

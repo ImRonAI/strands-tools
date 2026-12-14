@@ -39,6 +39,7 @@ from fastmcp import FastMCP
 from fastmcp.apps.approval import Approval
 from fastmcp.apps.choice import Choice
 from fastmcp.apps.file_upload import FileUpload
+from fastmcp.exceptions import ToolError
 from fastmcp.experimental.transforms.code_mode import (
     CodeMode,
     GetSchemas,
@@ -49,8 +50,6 @@ from fastmcp.experimental.transforms.code_mode import (
 from fastmcp.mcp_config import MCPConfig, StdioMCPServer
 from fastmcp.server import create_proxy
 from fastmcp.server.middleware.caching import CallToolSettings, ResponseCachingMiddleware
-from fastmcp.server.providers.aggregate import AggregateProvider
-from fastmcp.server.providers.skills import SkillProvider
 from fastmcp.server.transforms import PromptsAsTools, ResourcesAsTools, ToolTransform
 from fastmcp.tools.base import Tool
 from fastmcp.tools.tool_transform import ToolTransformConfig
@@ -86,9 +85,13 @@ from strands_server.runtime.inventory import (
     ArtifactType,
     InventoryEngine,
 )
+from strands_server.runtime.skills_sh import (
+    BASELINE_SKILLS_SH_TOOLS,
+    register_skills_sh_tools,
+)
 from strands_server.skills_provider import (
+    SkillsDirectoryProvider,
     get_all_skill_roots,
-    get_skills_directory_provider,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,6 +100,11 @@ logger = logging.getLogger(__name__)
 NAMESPACE_DOMAINS: Final[tuple[DomainName, ...]] = DOMAINS
 
 _DISCOVERED_SKILLS_CACHE: dict[str, SkillProperties] = {}
+
+
+def clear_discovered_skills_cache() -> None:
+    """Invalidate the discovered skills cache after skills are added, created, or edited."""
+    _DISCOVERED_SKILLS_CACHE.clear()
 
 
 def get_discovered_skills_map() -> dict[str, SkillProperties]:
@@ -136,6 +144,7 @@ class OperationsComposition:
         self._domain_codemode_servers: dict[DomainName, FastMCP] = {}
         self.domain_use_skill_tools: dict[DomainName, Callable[..., Any]] = {}
         self.domain_skill_properties: dict[DomainName, list[SkillProperties]] = {}
+        self.mounted_proxies: list[str] = []
 
         for ns in DOMAINS:
             sub_server = FastMCP(f"Strands {ns.title()}", mask_error_details=mask_error_details)
@@ -430,7 +439,7 @@ class OperationsComposition:
                     "output": outcome["content"][0]["text"],
                 }
             if "system_prompt" not in record.topology and record.artifact_type != "agent":
-                raise ValueError(
+                raise ToolError(
                     f"Fixture {record.id} has neither a formation ('nodes') nor an agent ('system_prompt') to run."
                 )
             from strands_graph_tool.agent_factory import build_agent_from_config
@@ -484,8 +493,8 @@ class OperationsComposition:
         all_tools = load_all_strands_tools()
         tools_by_name = {t.name: t for t in all_tools}
         counts: dict[DomainName, int] = {ns: 0 for ns in DOMAINS}
-        # Domain-specific skill tools are registered by `_register_domain_skill_tools`
-        per_domain_overridden = {"use_skill", "skill", "list_available_skills"}
+        # Domain-specific skill tools and baseline `skills.sh` tools are registered by `_register_domain_skill_tools`
+        per_domain_overridden = {"use_skill", "skill", "list_available_skills", *BASELINE_SKILLS_SH_TOOLS}
 
         for d in DOMAINS:
             assigned = get_domain_tools(d)
@@ -505,12 +514,14 @@ class OperationsComposition:
         logger.info("Distributed %d tools across 14 domains: %s", len(all_tools), counts)
 
     def _register_domain_skill_tools(self) -> None:
-        """Build and register domain-scoped `use_skill`, `skill`, and `list_available_skills` on each domain server."""
+        """Register domain-scoped skill tools (`use_skill`, `skill`, `list_available_skills`) and baseline `skills.sh` tools."""
         skills_map = get_discovered_skills_map()
         primary_dir = SKILLS_DIR if SKILLS_DIR.exists() else SAMPLE_SKILLS_DIR
 
         for d in DOMAINS:
             sub = self.sub_servers[d]
+            register_skills_sh_tools(sub, domain_tag=d)
+
             domain_skill_names = get_domain_skills(d)
             domain_skills: list[SkillProperties] = [
                 skills_map[s_name] for s_name in sorted(domain_skill_names) if s_name in skills_map
@@ -541,7 +552,7 @@ class OperationsComposition:
                         f"Execute a specialized '{d}' domain AgentSkill in an isolated sub-agent (Pattern #3) "
                         f"with its own context, system prompt, `references/` KB, `scripts/` sandbox, "
                         f"`assets/` tools, and the four `{d}` CodeMode meta tools (`get_tags`, `search`, "
-                        f"`get_schema`, `execute`) on the parent's LLM model ({len(domain_skills)} domain skills)."
+                        f"`get_schema`, `execute`) on the parent's LLM model ({len(domain_skills)} core skills)."
                     ),
                     tags={d, "skills", "agent_skills", "subagent", "pattern3", "use_skill"},
                 )
@@ -561,20 +572,18 @@ class OperationsComposition:
                 if skill_native is not None:
                     sub.add_tool(skill_native)
 
-            def make_list_domain_skills(
-                domain_name: DomainName,
-                scoped_skills: list[SkillProperties],
-            ) -> Any:
+            def make_list_domain_skills(domain_name: DomainName) -> Any:
                 def list_available_skills(
                     query: Annotated[
                         str | None,
                         Field(description="Optional substring filter on skill name or description."),
                     ] = None,
                 ) -> dict[str, object]:
-                    """List curated AgentSkills assigned to this domain orchestrator."""
+                    """List all installed AgentSkills (core + dynamically added/created via `skills.sh`)."""
                     q = (query or "").strip().lower()
+                    live_skills = sorted(get_discovered_skills_map().values(), key=lambda s: str(s.name))
                     rows: list[dict[str, object]] = []
-                    for s in scoped_skills:
+                    for s in live_skills:
                         s_name = str(s.name)
                         s_desc = str(s.description)
                         s_dir = str(s.skill_dir)
@@ -598,7 +607,7 @@ class OperationsComposition:
                 return list_available_skills
 
             list_tool = Tool.from_function(
-                make_list_domain_skills(d, domain_skills),
+                make_list_domain_skills(d),
                 name="list_available_skills",
                 tags={d, "skills", "agent_skills", "discovery"},
                 annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True),
@@ -607,27 +616,18 @@ class OperationsComposition:
             sub.add_tool(list_tool)
 
     def _register_domain_skill_providers(self) -> None:
-        """Attach domain-scoped FastMCP `SkillProvider`s (`skill://` resources) to each domain sub-server."""
+        """Attach native FastMCP `SkillsDirectoryProvider(reload=True)` (`skill://`) to every domain sub-server."""
         try:
-            base_provider = get_skills_directory_provider()
-            providers_by_name: dict[str, SkillProvider] = {}
-            for p in base_provider.providers:
-                if isinstance(p, SkillProvider):
-                    providers_by_name[p.skill_info.name] = p
-                    providers_by_name[p.skill_info.name.replace("_", "-")] = p
-
+            provider = SkillsDirectoryProvider(
+                roots=get_all_skill_roots(),
+                reload=True,
+                main_file_name="SKILL.md",
+                supporting_files="template",
+            )
             for d in DOMAINS:
-                agg = AggregateProvider()
-                seen_provider_names: set[str] = set()
-                for s_prop in self.domain_skill_properties.get(d, []):
-                    dir_name = Path(s_prop.skill_dir).name
-                    sp = providers_by_name.get(dir_name) or providers_by_name.get(s_prop.name)
-                    if sp is not None and sp.skill_info.name not in seen_provider_names:
-                        agg.add_provider(sp)
-                        seen_provider_names.add(sp.skill_info.name)
-                self.sub_servers[d].add_provider(agg)
+                self.sub_servers[d].add_provider(provider)
         except Exception as exc:
-            logger.warning("Failed to attach domain SkillProviders: %s", exc)
+            logger.warning("Failed to attach domain SkillsDirectoryProvider: %s", exc)
 
     def _mount_openapi_specs(self) -> None:
         """Mount OpenAPI specification sub-servers onto corresponding domains via FastMCP.from_openapi."""
@@ -696,7 +696,7 @@ class OperationsComposition:
                 if stdio_cfg is not None:
                     try:
                         cfg = MCPConfig(mcpServers={server_slug: stdio_cfg})
-                        proxy = create_proxy(cfg, mode="auto")
+                        proxy = create_proxy(cfg)
                         proxy.add_middleware(
                             ResponseCachingMiddleware(
                                 call_tool_settings=CallToolSettings(enabled=False),
@@ -704,6 +704,8 @@ class OperationsComposition:
                             )
                         )
                         server.mount(proxy, namespace=server_slug)
+                        if server_slug not in self.mounted_proxies:
+                            self.mounted_proxies.append(server_slug)
                         logger.info("Mounted MCP proxy '%s' onto domain '%s'", server_slug, d)
                     except Exception as exc:
                         logger.debug("Could not mount MCP proxy %s on %s: %s", server_slug, d, exc)

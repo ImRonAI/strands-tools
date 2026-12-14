@@ -203,12 +203,13 @@ async def show_places(
     title: str = "Results",
     subtitle: str | None = None,
 ) -> ToolResult:
-    """Render businesses, healthcare providers, or facilities as host-adaptive Prefab UI cards.
+    """Render any set of comparable options or directory items (e.g., products, contacts, vendors,
+    software plans, businesses, healthcare providers, or facilities) as host-adaptive Prefab UI cards.
 
-    Includes a photo or monogram media tile, open/closed badge, rating, highlights,
-    action buttons (Directions, Call, Website, and primary Book / Ask agent CTA),
+    Includes a photo or monogram media tile, status badge, rating/price metadata, highlights,
+    action buttons (Website, Call, Directions, and primary Ask agent / Book CTA),
     an expandable Details panel, and a Shortlist bookmark toggle with a sticky
-    'Compare (n)' tray that launches the 3-level comparison flow.
+    'Compare (n)' tray that launches the interactive 3-level comparison flow.
     """
     photos = await inline_photos(places)
     shortlisted_count = STATE.places.selectattr("shortlisted").length()

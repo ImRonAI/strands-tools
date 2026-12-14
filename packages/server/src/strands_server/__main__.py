@@ -23,7 +23,11 @@ for _extra_path in (
         sys.path.insert(0, _extra_str)
 
 from dotenv import load_dotenv
+import fastmcp
 from fastmcp import FastMCP
+from fastmcp.server.event_store import EventStore
+from fastmcp.server.http import StarletteWithLifespan
+import uvicorn
 
 from strands_server.auth.provider import build_auth
 from strands_server.domain_server import default_model_factory_from_env
@@ -111,21 +115,37 @@ def run_options() -> dict[str, object]:
     return options
 
 
+def build_http_app(server: FastMCP | None = None) -> StarletteWithLifespan:
+    """Create the Streamable HTTP ASGI app with native SEP-1699 `EventStore` resumability."""
+    target = server if server is not None else create_server()
+    origins = browser_origins_from_env(os.environ)
+    return target.http_app(
+        transport="http",
+        event_store=EventStore(),
+        retry_interval=2000,
+        middleware=browser_cors_middleware(origins) if origins else None,
+        allowed_origins=origins if origins else None,
+    )
+
+
 def main() -> None:
     opts = run_options()
     transport_val = str(opts.get("transport", "http"))
     if transport_val == "stdio":
         create_server().run(transport="stdio")
         return
-    host = opts.get("host")
-    port = opts.get("port")
-    origins = browser_origins_from_env(os.environ)
-    create_server().run(
-        transport="http",
-        host=host if isinstance(host, str) else None,
-        port=port if isinstance(port, int) else None,
-        middleware=browser_cors_middleware(origins) if origins else None,
-        allowed_origins=origins if origins else None,
+    host_opt = opts.get("host")
+    port_opt = opts.get("port")
+    host = host_opt if isinstance(host_opt, str) else fastmcp.settings.host
+    port = port_opt if isinstance(port_opt, int) else fastmcp.settings.port
+    http_app = build_http_app()
+    uvicorn.run(
+        http_app,
+        host=host,
+        port=port,
+        timeout_graceful_shutdown=2,
+        lifespan="on",
+        ws="websockets-sansio",
     )
 
 

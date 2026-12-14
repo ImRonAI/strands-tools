@@ -9,6 +9,7 @@ Executes one batched `POST /v1/systemone` forward pass containing all 15 paralle
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 import logging
 import os
 from typing import Any, Final, Literal, Mapping, cast
@@ -355,9 +356,10 @@ class StrandsDeciderRouter:
             return GeminiModel(client_args={"api_key": gemini_key}, model_id=DEFAULT_GEMINI_DECIDER_MODEL)
         return None
 
-    async def _route_via_llm_decisions(self, state: str, model: Model) -> RoutingDecision:
-        """Evaluate all 14 domain questions + 4 controls in one call via native Strands SDK."""
+    async def _stream_route_via_llm_decisions(self, state: str, model: Model) -> AsyncIterator[dict[str, Any]]:
+        """Stream all 14 domain questions + 4 controls via native Strands `Agent.stream_async` / `LLMDecisionModel`."""
         from strands import Agent
+        from strands.agent.agent_result import AgentResult
         from strands.models.litellm import LiteLLMModel
         from strands.models.openai import OpenAIModel
 
@@ -368,8 +370,8 @@ class StrandsDeciderRouter:
             f"{rubric}"
         )
 
-        # Native Strands `Agent(..., structured_output_model=...)` uses tool-based structured output
-        # so OpenAI-compatible endpoints that reject empty `tools: []` (such as NVIDIA NIM) work natively.
+        # Native Strands `Agent.stream_async(..., structured_output_model=...)` uses streaming chat completions
+        # plus tool-based structured output so OpenAI-compatible endpoints (such as NVIDIA NIM) stream natively.
         if isinstance(model, OpenAIModel) and not isinstance(model, LiteLLMModel):
 
             class _RouterAnswers(BaseModel):
@@ -397,8 +399,15 @@ class StrandsDeciderRouter:
                 system_prompt=system_prompt,
                 callback_handler=None,
             )
-            res = await router_agent.invoke_async(state, structured_output_model=_RouterAnswers)
-            parsed = res.structured_output
+            final_result: AgentResult | None = None
+            async for event in router_agent.stream_async(state, structured_output_model=_RouterAnswers):
+                if isinstance(event, Mapping):
+                    event_dict: dict[str, Any] = dict(cast(Mapping[str, Any], event))
+                    maybe_res: object = event_dict.get("result")
+                    if isinstance(maybe_res, AgentResult):
+                        final_result = maybe_res
+                    yield event_dict
+            parsed = final_result.structured_output if final_result is not None else None
             if not isinstance(parsed, _RouterAnswers):
                 raise RuntimeError("Router model did not return structured routing answers.")
             dumped = parsed.model_dump()
@@ -413,7 +422,8 @@ class StrandsDeciderRouter:
                     opts = q.options or []
                     idx = opts.index(str(val)) if str(val) in opts else 1
                     answers[q.name] = {"type": "score", "score": float(idx)}
-            return self.build_decision(answers)
+            yield {"decision": self.build_decision(answers)}
+            return
 
         from strands.decisions import LLMDecisionModel
         from strands.decisions.types import Question
@@ -441,13 +451,15 @@ class StrandsDeciderRouter:
                 opts = q.options or []
                 idx = opts.index(str(ans)) if str(ans) in opts else 1
                 answers[q.name] = {"type": "score", "score": float(idx)}
-        return self.build_decision(answers)
+        yield {"decision": self.build_decision(answers)}
 
-    async def route(self, state: str) -> RoutingDecision:
-        """Evaluate task against all 14 domains + 4 controls in a single request."""
+    async def stream_route(self, state: str) -> AsyncIterator[dict[str, Any]]:
+        """Stream routing events and yield a final `{"decision": RoutingDecision}` frame."""
         decision_llm = self._build_decision_llm()
         if decision_llm is not None:
-            return await self._route_via_llm_decisions(state, decision_llm)
+            async for event in self._stream_route_via_llm_decisions(state, decision_llm):
+                yield event
+            return
 
         payload: dict[str, Any] = {
             "state": state,
@@ -467,7 +479,18 @@ class StrandsDeciderRouter:
         if not isinstance(raw_ans, dict) or not raw_ans:
             raise RuntimeError(f"The decision model at {self.decider_url} returned no answers.")
         answers: dict[str, Any] = {str(k): v for k, v in cast(dict[object, object], raw_ans).items()}
-        return self.build_decision(answers)
+        yield {"decision": self.build_decision(answers)}
+
+    async def route(self, state: str) -> RoutingDecision:
+        """Evaluate task against all 14 domains + 4 controls in a single streaming request."""
+        decision: RoutingDecision | None = None
+        async for event in self.stream_route(state):
+            maybe = event.get("decision")
+            if isinstance(maybe, RoutingDecision):
+                decision = maybe
+        if decision is None:
+            raise RuntimeError("Router stream produced no RoutingDecision.")
+        return decision
 
     @staticmethod
     def _extract_noul_float(val: object) -> float:

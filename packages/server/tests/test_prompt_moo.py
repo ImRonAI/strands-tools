@@ -46,6 +46,8 @@ async def test_rejected_plan_never_reaches_an_orchestrator(tmp_path: Path) -> No
 
     run = await moo.start(READ_ONLY_PROMPT)
     assert run.status == "awaiting_approval"
+    assert run.decision is not None
+    assert run.plan is not None
     # Exactly the orchestrators the decision model rated at the set level are selected.
     assert run.selected == [name for name in DOMAINS if run.decision.scores[name] >= ACTIVATION_THRESHOLD]
     assert sorted(item.orchestrator for item in run.plan.assignments) == sorted(run.selected)
@@ -69,6 +71,7 @@ async def test_approved_plan_runs_every_selected_orchestrator_in_parallel(tmp_pa
     # A revision goes back to the same Prompt Agent session and the run still waits for approval.
     run = await moo.revise(run.run_id, "Use at most two steps per orchestrator.")
     assert run.status == "awaiting_approval"
+    assert run.plan is not None
     assert sorted(item.orchestrator for item in run.plan.assignments) == sorted(run.selected)
     assert all(len(item.steps) <= 2 for item in run.plan.assignments)
     assert run.prompts == {}
@@ -112,5 +115,6 @@ async def test_approved_plan_runs_every_selected_orchestrator_in_parallel(tmp_pa
     # follow-up plan, and the run waits for the user's approval again before anything else runs.
     run = await moo.review(run.run_id, "Shorten the follow-up to one step per orchestrator.")
     assert run.status == "awaiting_approval"
+    assert run.plan is not None
     assert sorted(item.orchestrator for item in run.plan.assignments) == sorted(run.selected)
     assert run.prompts == {}

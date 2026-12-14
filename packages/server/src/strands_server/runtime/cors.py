@@ -10,7 +10,14 @@ from starlette.middleware.cors import CORSMiddleware
 
 BROWSER_ORIGINS_ENV = "STRANDS_BROWSER_ORIGINS"
 FALLBACK_ORIGINS_ENV = "OUBLIAI_BROWSER_ORIGINS"
-MCP_REQUEST_HEADERS = ("mcp-protocol-version", "mcp-session-id", "Authorization", "Content-Type")
+MCP_REQUEST_HEADERS = (
+    "mcp-protocol-version",
+    "mcp-session-id",
+    "mcp-method",
+    "mcp-name",
+    "Authorization",
+    "Content-Type",
+)
 MCP_EXPOSED_HEADERS = ("mcp-session-id",)
 
 

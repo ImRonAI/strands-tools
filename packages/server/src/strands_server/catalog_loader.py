@@ -1324,16 +1324,18 @@ def load_all_strands_tools(*, force_reload: bool = False) -> list[Tool]:
 
 def register_catalog_on_operations(operations: FastMCP) -> int:
     """Register all native tools on the `operations` server and attach native `ToolTransform`."""
+    from strands_server.runtime.skills_sh import register_skills_sh_tools
     from strands_server.skills_provider import get_skills_directory_provider
 
     tools = load_all_strands_tools()
     for tool_obj in tools:
         operations.add_tool(tool_obj)
+    register_skills_sh_tools(operations)
 
     operations.add_transform(build_core_capability_transforms())
 
     try:
-        operations.add_provider(get_skills_directory_provider())
+        operations.add_provider(get_skills_directory_provider(reload=True))
     except Exception as exc:
         logger.warning("Failed to attach SkillsDirectoryProvider: %s", exc)
 

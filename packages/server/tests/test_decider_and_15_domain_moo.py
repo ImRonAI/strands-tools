@@ -406,14 +406,14 @@ async def test_domain_skill_provider_resources_and_pattern3_use_skill(tmp_path: 
     )
     care_orch = DomainOrchestrator(domain="care", composition=composition)
 
-    # 1. Read skill://dbsnp-database/SKILL.md directly from the care domain sub-server
-    skill_md = await care_orch.read_skill_resource("dbsnp-database", "SKILL.md")
-    assert "dbsnp" in skill_md.lower()
+    # 1. Read skill://strands-server-navigation/SKILL.md directly from the care domain sub-server
+    skill_md = await care_orch.read_skill_resource("strands-server-navigation", "SKILL.md")
+    assert "prompt_moo" in skill_md.lower()
 
-    # 2. Execute Pattern #3 isolated `use_skill` sub-agent on `dbsnp-database`, on the real model
+    # 2. Execute Pattern #3 isolated `use_skill` sub-agent on `strands-server-navigation`, on the real model
     skill_res = await care_orch.execute_skill(
-        skill_name="dbsnp-database",
-        request="Using only the skill's reference material, say in two sentences what dbSNP is. Read only.",
+        skill_name="strands-server-navigation",
+        request="Using only the skill's instructions, summarize in two sentences how a domain orchestrator uses CodeMode. Read only.",
     )
     assert skill_res["status"] == "EXECUTED"
     assert skill_res["domain"] == "care"
